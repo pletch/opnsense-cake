@@ -1,6 +1,6 @@
 <model>
     <mount>//OPNsense/Cake</mount>
-    <version>1.3.0</version>
+    <version>1.4.0</version>
     <description>CAKE scheduler settings for traffic shaper pipes</description>
     <items>
         <general>
@@ -136,6 +136,10 @@
                     <ValidationMessage>Memory limit must be between 1 and 256 MB.</ValidationMessage>
                 </memlimit>
                 <description type="DescriptionField"/>
+                <origin type="TextField">
+                    <Mask>/^([a-z,A-Z,1-9]){0,30}$/</Mask>
+                    <ValidationMessage>Origin should be regular text of max 30 characters.</ValidationMessage>
+                </origin>
             </pipe>
         </pipes>
     </items>
