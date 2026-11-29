@@ -130,6 +130,7 @@
 #ifndef CAKE_UPSTREAM
 #include <sys/ucred.h>
 #include <sys/jail.h>		/* TD_TO_VNET */
+#include <sys/priv.h>
 #endif
 #include <net/vnet.h>
 #include <sys/libkern.h>
@@ -224,6 +225,28 @@ cake_defaults = {5000, 100000, CAKE_ECN_ENABLED, CAKE_DIFFSERV_DIFFSERV3,
  */
 #define	cake_dsrc(mode)	(((mode) & CAKE_FLOW_DUAL_SRC) == CAKE_FLOW_DUAL_SRC)
 #define	cake_ddst(mode)	(((mode) & CAKE_FLOW_DUAL_DST) == CAKE_FLOW_DUAL_DST)
+
+#ifndef CAKE_UPSTREAM
+/*
+ * Per-host counters (struct cake_host_stats), off by default: 1 when they
+ * are wanted, and a generation bumped on every change, which each instance
+ * compares on its next packet to allocate or free its own.
+ */
+#ifndef CAKE_HOST_STATS_DEFAULT
+#define	CAKE_HOST_STATS_DEFAULT	0
+#endif
+static u_int cake_host_stats = CAKE_HOST_STATS_DEFAULT;
+static u_int cake_host_stats_gen;
+#define	CAKE_HS_SRC	0
+#define	CAKE_HS_DST	1
+
+/* a packet's addresses, for the host slots it is counted in */
+struct cake_addrs {
+	uint8_t	ver;		/* 4, 6, or 0: not an IP packet */
+	uint8_t	src[16];
+	uint8_t	dst[16];
+};
+#endif /* !CAKE_UPSTREAM */
 
 /*
  * DSCP to tin maps, following the tin definitions in tc-cake(8).
@@ -346,6 +369,35 @@ cake_sysctl_target_handler(SYSCTL_HANDLER_ARGS)
 }
 #endif /* !CAKE_UPSTREAM */
 
+#ifndef CAKE_UPSTREAM
+/*
+ * net.inet.ip.dummynet.cake.host_stats. Without Giant, so the value is
+ * stored before the generation is bumped (release), and an instance reads
+ * the generation (acquire) before the value: one that sees the new
+ * generation sees the new value. Writers racing each other each bump the
+ * generation after their store, so the last store is always followed by a
+ * bump and every instance ends up following the final value.
+ */
+static int
+cake_sysctl_host_stats_handler(SYSCTL_HANDLER_ARGS)
+{
+	u_int value;
+	int error;
+
+	value = atomic_load_int(&cake_host_stats);
+	error = sysctl_handle_int(oidp, &value, 0, req);
+	if (error != 0 || req->newptr == NULL)
+		return (error);
+	if (value > 1)
+		return (EINVAL);
+	if (value != atomic_load_int(&cake_host_stats)) {
+		atomic_store_int(&cake_host_stats, value);
+		atomic_add_rel_int(&cake_host_stats_gen, 1);
+	}
+	return (0);
+}
+#endif /* !CAKE_UPSTREAM */
+
 #ifdef CAKE_KNOBS
 SYSBEGIN(f4)
 
@@ -399,6 +451,11 @@ SYSCTL_UINT(_net_inet_ip_dummynet_cake, OID_AUTO, flowmode,
 	CTLFLAG_RW, &cake_defaults.flow_mode, CAKE_FLOW_TRIPLE,
 	"CAKE flow isolation (0 flowblind, 1 srchost, 2 dsthost, 3 hosts, "
 	"4 flows, 5 dual-srchost, 6 dual-dsthost, 7 triple-isolate)");
+SYSCTL_PROC(_net_inet_ip_dummynet_cake, OID_AUTO, host_stats,
+    CTLTYPE_UINT | CTLFLAG_RWTUN | CTLFLAG_MPSAFE,
+    NULL, 0, cake_sysctl_host_stats_handler, "IU",
+    "CAKE per-host counters in the stats (1 on; dual-* and triple-isolate "
+    "modes, 64 bytes per host slot and isolated direction)");
 #endif
 #endif /* !CAKE_UPSTREAM */
 
@@ -619,6 +676,38 @@ cobalt_should_drop(struct cobalt_vars *v, struct cobalt_params *p,
 	return (drop);
 }
 
+#ifndef CAKE_UPSTREAM
+enum { CAKE_HS_SENT, CAKE_HS_DROP, CAKE_HS_MARK, CAKE_HS_UNDROP };
+
+/*
+ * count a packet of flow 'q' sent, dropped or marked on its host slots;
+ * UNDROP takes back a drop the tin does not count either (a filtered ACK)
+ */
+static __inline void
+cake_host_count(struct cake_si *si, struct cake_flow *q, int what,
+	uint32_t len)
+{
+	struct cake_host_stats *hs;
+	int d;
+
+	for (d = CAKE_HS_SRC; d <= CAKE_HS_DST; d++) {
+		if (__predict_true(si->hstats[d] == NULL))
+			continue;
+		hs = &si->hstats[d][q->tin * si->flows_cnt +
+		    (d == CAKE_HS_SRC ? q->srchost : q->dsthost)];
+		if (what == CAKE_HS_SENT) {
+			hs->tx_pkts++;
+			hs->tx_bytes += len;
+		} else if (what == CAKE_HS_DROP)
+			hs->drops++;
+		else if (what == CAKE_HS_UNDROP)
+			hs->drops--;
+		else
+			hs->ecn_marks++;
+	}
+}
+#endif /* !CAKE_UPSTREAM */
+
 /*
  * Update the flow, tin, main queue and scheduler instance statistics:
  *   negative len, drop	a drop from the queue
@@ -643,6 +732,9 @@ cake_update_stats(struct cake_flow *q, struct cake_si *si, int len,
 		si->_si.ni.drops++;
 		si->tins[q->tin].drops++;
 		V_dn_cfg.io_pkt_drop++;
+#ifndef CAKE_UPSTREAM
+		cake_host_count(si, q, CAKE_HS_DROP, 0);
+#endif
 	}
 
 	if (!drop || (drop && len < 0)) {
@@ -1535,6 +1627,91 @@ cake_set_hosts(struct cake_si *si, struct cake_flow *f, uint32_t srch,
 		cake_host_bulk(si, f, 1);
 }
 
+#ifndef CAKE_UPSTREAM
+/* a packet's source and destination addresses, for the per-host counters */
+static void
+cake_host_addrs(struct mbuf *m, struct cake_addrs *a)
+{
+	struct ip *ip;
+	struct ip6_hdr *ip6;
+	int off;
+
+	off = dn_tag_get(m)->iphdr_off;
+	a->ver = 0;
+	if (m->m_len < off + (int)sizeof(struct ip))
+		return;
+	ip = (struct ip *)mtodo(m, off);
+	/* the packets cake_hash_flow() puts on host hash 0 have no address */
+	if (ip->ip_v == 4 && ip->ip_hl >= sizeof(struct ip) >> 2) {
+		a->ver = 4;
+		memcpy(a->src, &ip->ip_src, 4);
+		memcpy(a->dst, &ip->ip_dst, 4);
+	} else if (ip->ip_v == 6 &&
+	    m->m_len >= off + (int)sizeof(struct ip6_hdr)) {
+		ip6 = (struct ip6_hdr *)ip;
+		a->ver = 6;
+		memcpy(a->src, &ip6->ip6_src, 16);
+		memcpy(a->dst, &ip6->ip6_dst, 16);
+	}
+}
+
+/*
+ * A packet of the host at 'addr' was put on host slot 'slot' of tin 'tin':
+ * if the slot is the host's own (its tag) but its counters are still
+ * another host's, or nobody's, they start again for this host, and the
+ * old ones go to the tin's retired entry. If every way of the set was in
+ * use, the host shares a slot that is not its own: counted as shared.
+ */
+static void
+cake_host_claim(struct cake_si *si, int d, uint32_t tin, uint32_t slot,
+	int own, uint8_t ver, const uint8_t *addr)
+{
+	struct cake_host_stats *hs, *old;
+	uint32_t gen;
+	size_t alen = ver == 6 ? 16 : ver == 4 ? 4 : 0;
+
+	hs = &si->hstats[d][tin * si->flows_cnt + slot];
+	if (!own) {
+		hs->shared++;
+		return;
+	}
+	if (__predict_true(hs->gen != 0 && hs->ver == ver &&
+	    memcmp(hs->addr, addr, alen) == 0))
+		return;
+	old = &si->hstats[d][si->tin_cnt * si->flows_cnt + tin];
+	old->tx_pkts += hs->tx_pkts;
+	old->tx_bytes += hs->tx_bytes;
+	old->drops += hs->drops;
+	old->ecn_marks += hs->ecn_marks;
+	old->shared += hs->shared;
+	gen = hs->gen + 1;
+	memset(hs, 0, sizeof(*hs));
+	hs->gen = gen;
+	hs->ver = ver;
+	memcpy(hs->addr, addr, alen);
+}
+
+/*
+ * With per-host counters, after cake_set_hosts(): claim the flow's host
+ * slots for the packet's addresses, or count it as shared.
+ */
+static void
+cake_host_claims(struct cake_si *si, struct cake_flow *f, struct mbuf *m,
+	uint32_t srch, uint32_t dsth)
+{
+	struct cake_host *hosts = &si->hosts[f->tin * si->flows_cnt];
+	struct cake_addrs a;
+
+	cake_host_addrs(m, &a);
+	if (si->hstats[CAKE_HS_SRC] != NULL)
+		cake_host_claim(si, CAKE_HS_SRC, f->tin, f->srchost,
+		    hosts[f->srchost].srchost_tag == srch, a.ver, a.src);
+	if (si->hstats[CAKE_HS_DST] != NULL)
+		cake_host_claim(si, CAKE_HS_DST, f->tin, f->dsthost,
+		    hosts[f->dsthost].dsthost_tag == dsth, a.ver, a.dst);
+}
+#endif /* !CAKE_UPSTREAM */
+
 /*
  * A flow's deficit refill: its tin's quantum shared between the bulk
  * flows of its busiest host, as cake_get_flow_quantum(): 65535 / load in
@@ -1792,10 +1969,17 @@ cake_flow_dequeue(struct cake_flow *f, struct cake_si *si, uint64_t now_ns)
 #endif
 		if (marked)
 			tin->ecn_marks++;
+#ifndef CAKE_UPSTREAM
+		if (marked)
+			cake_host_count(si, f, CAKE_HS_MARK, 0);
+#endif
 
 		/* last packet in queue may be marked, shouldn't be dropped */
 		if (!drop || f->mq.head == NULL) {
 			cake_tin_sent(tin, m, now_ns, pkt_ts);
+#ifndef CAKE_UPSTREAM
+			cake_host_count(si, f, CAKE_HS_SENT, m->m_pkthdr.len);
+#endif
 			return (m);
 		}
 
@@ -2021,6 +2205,76 @@ cake_alloc(size_t n, size_t size)
 }
 #endif
 
+#ifndef CAKE_UPSTREAM
+/* free an instance's per-host counters */
+static void
+cake_host_stats_free(struct cake_si *si)
+{
+	free(si->hstats[CAKE_HS_SRC], M_DUMMYNET);
+	free(si->hstats[CAKE_HS_DST], M_DUMMYNET);
+	si->hstats[CAKE_HS_SRC] = si->hstats[CAKE_HS_DST] = NULL;
+}
+
+/*
+ * Allocate or free an instance's per-host counters after host_stats
+ * changed, or for new tables: a slot and a retired entry per tin for each
+ * direction its isolation mode keeps hosts for. If memory is short it
+ * goes without them until host_stats changes again or tables are rebuilt.
+ */
+static void
+cake_host_stats_sync(struct cake_si *si)
+{
+	uint32_t n = si->tin_cnt * si->flows_cnt + si->tin_cnt;
+
+	/* the generation before the value: see the sysctl's handler */
+	si->hstats_gen = atomic_load_acq_int(&cake_host_stats_gen);
+	if (atomic_load_int(&cake_host_stats) == 0) {
+		cake_host_stats_free(si);
+		return;
+	}
+	if (cake_dsrc(si->flow_mode) && si->hstats[CAKE_HS_SRC] == NULL)
+		si->hstats[CAKE_HS_SRC] = cake_alloc(n,
+		    sizeof(struct cake_host_stats));
+	if (cake_ddst(si->flow_mode) && si->hstats[CAKE_HS_DST] == NULL)
+		si->hstats[CAKE_HS_DST] = cake_alloc(n,
+		    sizeof(struct cake_host_stats));
+}
+
+/*
+ * New tables with the same tins: what the old counters of a direction
+ * kept in both counted (hosts and retired) goes to the new retired
+ * entries, so the hosts still add up to their tin. With another tin count
+ * the tins mean other DSCPs, and the counters start again.
+ */
+static void
+cake_host_stats_carry(struct cake_si *si, struct cake_host_stats **old,
+	uint32_t tin_cnt, uint32_t flows_cnt)
+{
+	struct cake_host_stats *hs, *r;
+	uint32_t d, t, j;
+
+	if (tin_cnt != si->tin_cnt)
+		return;
+	for (d = CAKE_HS_SRC; d <= CAKE_HS_DST; d++) {
+		if (old[d] == NULL || si->hstats[d] == NULL)
+			continue;
+		for (t = 0; t < tin_cnt; t++) {
+			r = &si->hstats[d][si->tin_cnt * si->flows_cnt + t];
+			for (j = 0; j <= flows_cnt; j++) {
+				hs = j < flows_cnt ?
+				    &old[d][t * flows_cnt + j] :
+				    &old[d][tin_cnt * flows_cnt + t];
+				r->tx_pkts += hs->tx_pkts;
+				r->tx_bytes += hs->tx_bytes;
+				r->drops += hs->drops;
+				r->ecn_marks += hs->ecn_marks;
+				r->shared += hs->shared;
+			}
+		}
+	}
+}
+#endif /* !CAKE_UPSTREAM */
+
 /*
  * Enqueue a packet into the flow selected by its tin and 5-tuple.
  */
@@ -2043,6 +2297,11 @@ cake_enqueue(struct dn_sch_inst *_si, struct dn_queue *_q,
 
 	if (__predict_false(CAKE_STALE(si, schk)))
 		cake_reconfig(si, schk);
+#ifndef CAKE_UPSTREAM
+	if (__predict_false(si->hstats_gen !=
+	    atomic_load_int(&cake_host_stats_gen)))
+		cake_host_stats_sync(si);
+#endif
 
 	/*
 	 * an empty packet would be queued but not counted, as the counters
@@ -2065,6 +2324,12 @@ cake_enqueue(struct dn_sch_inst *_si, struct dn_queue *_q,
 	f = cake_lookup_flow(si, t, hash);
 	if (cake_dsrc(si->flow_mode) || cake_ddst(si->flow_mode))
 		cake_set_hosts(si, f, srch, dsth);
+#ifndef CAKE_UPSTREAM
+	/* only kept for the directions the isolation mode keeps hosts for */
+	if (__predict_false(si->hstats[CAKE_HS_SRC] != NULL ||
+	    si->hstats[CAKE_HS_DST] != NULL))
+		cake_host_claims(si, f, m, srch, dsth);
+#endif
 
 	/* an idle link without debt starts again now, as in sch_cake */
 	if (si->main_q.ni.length == 0 && si->link_time < now_ns) {
@@ -2129,6 +2394,9 @@ cake_enqueue(struct dn_sch_inst *_si, struct dn_queue *_q,
 			cake_update_stats(f, si, -ack->m_pkthdr.len, 1);
 			/* in ack_drops only, as sch_cake counts it */
 			tin->drops--;
+#ifndef CAKE_UPSTREAM
+			cake_host_count(si, f, CAKE_HS_UNDROP, 0);
+#endif
 			FREE_PKT(ack);
 		}
 	}
@@ -2706,6 +2974,11 @@ cake_new_tables(struct cake_si *si, struct cake_schk *schk)
 		flows[i].tin = i / si->flows_cnt;
 		cobalt_vars_init(&flows[i].cvars);
 	}
+#ifndef CAKE_UPSTREAM
+	/* the caller frees any old ones, sized for the old tables */
+	si->hstats[CAKE_HS_SRC] = si->hstats[CAKE_HS_DST] = NULL;
+	cake_host_stats_sync(si);
+#endif
 	/* entry j * CAKE_MAX_TINS + t: flow j of tin t, as in cake_init() */
 	for (j = 0; j < si->flows_cnt; j++)
 		for (i = 0; i < CAKE_MAX_TINS; i++) {
@@ -2763,6 +3036,11 @@ cake_reconfig(struct cake_si *si, struct cake_schk *schk)
 	struct dn_sch_cake_parms *cfg = &schk->cfg;
 	struct cake_flow *flows = si->flows;
 	struct cake_host *hosts = si->hosts;
+#ifndef CAKE_UPSTREAM
+	struct cake_host_stats *hs_old[2] = { si->hstats[CAKE_HS_SRC],
+	    si->hstats[CAKE_HS_DST] };
+	uint32_t tins_old = si->tin_cnt, flows_old = si->flows_cnt;
+#endif
 	uint32_t *heap = si->overflow_heap;
 	uint32_t i, n, bw;
 
@@ -2794,6 +3072,11 @@ cake_reconfig(struct cake_si *si, struct cake_schk *schk)
 		return;		/* keep the old tables, try again later */
 	}
 	cake_free_tables(si, flows, hosts, heap, n);
+#ifndef CAKE_UPSTREAM
+	cake_host_stats_carry(si, hs_old, tins_old, flows_old);
+	free(hs_old[CAKE_HS_SRC], M_DUMMYNET);
+	free(hs_old[CAKE_HS_DST], M_DUMMYNET);
+#endif
 #ifdef CAKE_DEBUG
 	CAKE_COUNT(cake_rebuilds);
 #endif
@@ -2844,6 +3127,9 @@ cake_stash(struct cake_si *si, struct cake_schk *schk)
 
 	s->flows = si->flows;
 	s->hosts = si->hosts;
+	s->hstats[CAKE_HS_SRC] = si->hstats[CAKE_HS_SRC];
+	s->hstats[CAKE_HS_DST] = si->hstats[CAKE_HS_DST];
+	s->hstats_gen = si->hstats_gen;
 	s->overflow_heap = si->overflow_heap;
 	s->overflow_timeout = si->overflow_timeout;
 	cake_move_tins(s->tins, si->tins, si->tin_cnt);
@@ -2862,6 +3148,7 @@ cake_stash(struct cake_si *si, struct cake_schk *schk)
 	s->vnet = si->vnet;
 	si->flows = NULL;
 	si->hosts = NULL;
+	si->hstats[CAKE_HS_SRC] = si->hstats[CAKE_HS_DST] = NULL;
 
 	mtx_lock(&cake_instances_mtx);
 	LIST_INSERT_HEAD(&cake_stashes, s, all);
@@ -2883,6 +3170,9 @@ cake_adopt(struct cake_si *si, struct cake_schk *schk)
 
 	si->flows = s->flows;
 	si->hosts = s->hosts;
+	si->hstats[CAKE_HS_SRC] = s->hstats[CAKE_HS_SRC];
+	si->hstats[CAKE_HS_DST] = s->hstats[CAKE_HS_DST];
+	si->hstats_gen = s->hstats_gen;
 	si->overflow_heap = s->overflow_heap;
 	si->overflow_timeout = s->overflow_timeout;
 	cake_move_tins(si->tins, s->tins, s->tin_cnt);
@@ -2900,6 +3190,7 @@ cake_adopt(struct cake_si *si, struct cake_schk *schk)
 	cake_link_params(si);
 	s->flows = NULL;
 	s->hosts = NULL;
+	s->hstats[CAKE_HS_SRC] = s->hstats[CAKE_HS_DST] = NULL;
 	s->overflow_heap = NULL;
 #ifdef CAKE_DEBUG
 	CAKE_COUNT(cake_adoptions);
@@ -2999,6 +3290,9 @@ cake_free_sched(struct dn_sch_inst *_si)
 			dn_free_pkts(si->flows[i].mq.head);
 		free(si->flows , M_DUMMYNET);
 		free(si->hosts, M_DUMMYNET);
+#ifndef CAKE_UPSTREAM
+		cake_host_stats_free(si);
+#endif
 		free(si->overflow_heap, M_DUMMYNET);
 		si->flows = NULL;
 		si->hosts = NULL;
@@ -3168,9 +3462,13 @@ cake_destroy(struct dn_schk *_schk)
 		mtx_unlock(&cake_instances_mtx);
 		free(schk->stash.flows, M_DUMMYNET);
 		free(schk->stash.hosts, M_DUMMYNET);
+		free(schk->stash.hstats[CAKE_HS_SRC], M_DUMMYNET);
+		free(schk->stash.hstats[CAKE_HS_DST], M_DUMMYNET);
 		free(schk->stash.overflow_heap, M_DUMMYNET);
 		schk->stash.flows = NULL;
 		schk->stash.hosts = NULL;
+		schk->stash.hstats[CAKE_HS_SRC] = NULL;
+		schk->stash.hstats[CAKE_HS_DST] = NULL;
 		schk->stash.overflow_heap = NULL;
 	}
 	if (schk->held) {
@@ -3192,6 +3490,22 @@ cake_destroy(struct dn_schk *_schk)
  * sleep. Its buffer is allocated with the locks released, so the entries
  * are counted again once they are held, and the allocation retried if
  * they no longer fit: nothing is left out.
+ *
+ * With host_stats, the tin lines are followed by a line per host slot in
+ * use and per tin's retired entry, also "name value" pairs, which start
+ * with "host" and the address (or "-" for a non-IP packet's slot,
+ * "retired" for the counters of hosts whose slots changed hands), so that
+ * a reader of the tin lines can tell them apart (every value of those is
+ * a number), then "fmt 1", the format version of the rest:
+ *	host 192.0.2.10 fmt 1 sched 1 inst 0 tin 1 slot 37 dir dst gen 1
+ *	    pkts 1200 bytes 1650000 drops 12 marks 3 shared 0
+ * dir is src or dst, the direction the isolation mode keeps hosts for;
+ * gen counts the hosts the slot has had, and its counters are this host's
+ * since it got the slot; shared counts packets of other hosts put on it
+ * because their set of slots was full (their counts are in this line).
+ * The hosts and retired entries of a tin add up to its pkts, bytes,
+ * drops and marks since host_stats was turned on. Host lines go only to
+ * a reader with PRIV_NETINET_DUMMYNET, the privilege dnctl needs.
  */
 struct cake_tin_snap {
 	uint32_t	sched, inst, diffserv, tin;
@@ -3199,34 +3513,100 @@ struct cake_tin_snap {
 	struct cake_tin	b;
 };
 
+struct cake_host_snap {
+	uint32_t	sched, inst, tin;
+	uint32_t	slot;		/* UINT32_MAX: the tin's retired entry */
+	uint32_t	dir;		/* CAKE_HS_SRC, CAKE_HS_DST */
+	struct cake_host_stats hs;
+};
+
+/*
+ * The host entries worth a line, copied to 'out' unless it is NULL: the
+ * slots that have had a host or counted a packet, and the retired
+ * entries with counts.
+ */
+static u_int
+cake_host_snap(struct cake_host_stats *const *hstats, uint32_t tin_cnt,
+	uint32_t flows_cnt, uint32_t sched, uint32_t inst,
+	struct cake_host_snap *out)
+{
+	struct cake_host_stats *hs;
+	uint32_t d, i, slots = tin_cnt * flows_cnt;
+	u_int n = 0;
+
+	for (d = CAKE_HS_SRC; d <= CAKE_HS_DST; d++) {
+		if (hstats[d] == NULL)
+			continue;
+		for (i = 0; i < slots + tin_cnt; i++) {
+			hs = &hstats[d][i];
+			if (hs->gen == 0 && (hs->tx_pkts | hs->drops |
+			    hs->ecn_marks | hs->shared) == 0)
+				continue;
+			if (out != NULL) {
+				out[n].sched = sched;
+				out[n].inst = inst;
+				out[n].tin = i < slots ? i / flows_cnt :
+				    i - slots;
+				out[n].slot = i < slots ? i % flows_cnt :
+				    UINT32_MAX;
+				out[n].dir = d;
+				out[n].hs = *hs;
+			}
+			n++;
+		}
+	}
+	return (n);
+}
+
 static int
 cake_sysctl_stats(SYSCTL_HANDLER_ARGS)
 {
 	struct cake_tin_snap *snap;
+	struct cake_host_snap *hsnap;
+	struct cake_host_stats *hs;
 	struct cake_si *si;
 	struct cake_stash *s;
 	struct cake_tin *b;
 	struct sbuf sb;
-	u_int cap = 0, need, n = 0, inst = 0, i, t, tries;
-	int error;
+	struct cake_host_stats *const nohosts[2] = { NULL, NULL };
+	char addr[48], slot[12];
+	u_int cap = 0, need, hcap = 0, hneed, n = 0, hn = 0, inst = 0, i, t;
+	u_int tries;
+	int error, hosts;
 
+	/*
+	 * Host lines name hosts and their traffic: only for a reader who may
+	 * administer dummynet (as dnctl needs), which in a jail takes a vnet
+	 * of its own; the instances listed are always the reader's vnet's.
+	 * Anyone else gets the tin lines alone, as without host_stats.
+	 */
+	hosts = priv_check(req->td, PRIV_NETINET_DUMMYNET) == 0;
 	snap = NULL;
+	hsnap = NULL;
 	CURVNET_SET(TD_TO_VNET(curthread));
 	for (tries = 0;; tries++) {
 		DN_BH_WLOCK();
 		mtx_lock(&cake_instances_mtx);
-		need = 0;
+		need = hneed = 0;
 		LIST_FOREACH(si, &cake_instances, all)
-			if (si->vnet == curvnet)
+			if (si->vnet == curvnet) {
 				need += si->tin_cnt;
+				hneed += cake_host_snap(hosts ? si->hstats :
+				    nohosts, si->tin_cnt, si->flows_cnt, 0, 0,
+				    NULL);
+			}
 		LIST_FOREACH(s, &cake_stashes, all)
-			if (s->vnet == curvnet)
+			if (s->vnet == curvnet) {
 				need += s->tin_cnt;
-		if (snap != NULL && need <= cap)
+				hneed += cake_host_snap(hosts ? s->hstats :
+				    nohosts, s->tin_cnt, s->flows_cnt, 0, 0, NULL);
+			}
+		if (snap != NULL && need <= cap && hneed <= hcap)
 			break;		/* it fits; both locks stay held */
 		mtx_unlock(&cake_instances_mtx);
 		DN_BH_WUNLOCK();
 		free(snap, M_TEMP);
+		free(hsnap, M_TEMP);
 		if (tries == 10) {	/* instances keep appearing faster */
 			CURVNET_RESTORE();
 			return (EAGAIN);
@@ -3234,6 +3614,9 @@ cake_sysctl_stats(SYSCTL_HANDLER_ARGS)
 		/* with room for an instance or two created meanwhile */
 		cap = need + 2 * CAKE_MAX_TINS;
 		snap = malloc(cap * sizeof(*snap), M_TEMP, M_WAITOK);
+		/* and for hosts arriving meanwhile */
+		hcap = hneed + hneed / 8 + 16;
+		hsnap = malloc(hcap * sizeof(*hsnap), M_TEMP, M_WAITOK);
 	}
 
 	LIST_FOREACH(si, &cake_instances, all) {
@@ -3248,6 +3631,9 @@ cake_sysctl_stats(SYSCTL_HANDLER_ARGS)
 			    cake_tin_share[si->cfg.diffserv][t]) >> 16;
 			snap[n].b = si->tins[t];
 		}
+		hn += cake_host_snap(hosts ? si->hstats : nohosts,
+		    si->tin_cnt, si->flows_cnt, si->_si.sched->sch.sched_nr,
+		    inst, &hsnap[hn]);
 		inst++;
 	}
 	/* kept from an expired instance: its counters, nothing queued */
@@ -3263,6 +3649,9 @@ cake_sysctl_stats(SYSCTL_HANDLER_ARGS)
 			    cake_tin_share[s->cfg.diffserv][t]) >> 16;
 			snap[n].b = s->tins[t];
 		}
+		hn += cake_host_snap(hosts ? s->hstats : nohosts,
+		    s->tin_cnt, s->flows_cnt, s->sched->sch.sched_nr, inst,
+		    &hsnap[hn]);
 		inst++;
 	}
 	mtx_unlock(&cake_instances_mtx);
@@ -3288,14 +3677,39 @@ cake_sysctl_stats(SYSCTL_HANDLER_ARGS)
 		    (uintmax_t)b->way_collisions, (uintmax_t)b->peak_delay / 1000,
 		    (uintmax_t)b->avg_delay / 1000, (uintmax_t)b->base_delay / 1000);
 	}
+	for (i = 0; i < hn; i++) {
+		hs = &hsnap[i].hs;
+		if (hsnap[i].slot == UINT32_MAX)
+			strlcpy(addr, "retired", sizeof(addr));
+		else if (hs->ver == 4)
+			inet_ntop(AF_INET, hs->addr, addr, sizeof(addr));
+		else if (hs->ver == 6)
+			inet_ntop(AF_INET6, hs->addr, addr, sizeof(addr));
+		else
+			strlcpy(addr, "-", sizeof(addr));
+		if (hsnap[i].slot == UINT32_MAX)
+			strlcpy(slot, "-", sizeof(slot));
+		else
+			snprintf(slot, sizeof(slot), "%u", hsnap[i].slot);
+		sbuf_printf(&sb, "host %s fmt 1 sched %u inst %u tin %u "
+		    "slot %s dir %s gen %u pkts %ju bytes %ju drops %ju "
+		    "marks %ju shared %ju\n", addr, hsnap[i].sched,
+		    hsnap[i].inst, hsnap[i].tin, slot,
+		    hsnap[i].dir == CAKE_HS_SRC ? "src" : "dst", hs->gen,
+		    (uintmax_t)hs->tx_pkts, (uintmax_t)hs->tx_bytes,
+		    (uintmax_t)hs->drops, (uintmax_t)hs->ecn_marks,
+		    (uintmax_t)hs->shared);
+	}
 	error = sbuf_finish(&sb);
 	sbuf_delete(&sb);
 	free(snap, M_TEMP);
+	free(hsnap, M_TEMP);
 	return (error);
 }
 SYSCTL_PROC(_net_inet_ip_dummynet_cake, OID_AUTO, stats,
     CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_MPSAFE, NULL, 0,
-    cake_sysctl_stats, "A", "CAKE per-tin statistics of every instance");
+    cake_sysctl_stats, "A", "CAKE per-tin statistics of every instance, "
+    "and per-host ones with host_stats (for dummynet's administrator)");
 #endif /* !CAKE_UPSTREAM */
 
 /*
