@@ -1,0 +1,84 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: pletch <17855860+pletch@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 23:00:00 -0500
+Subject: [PATCH] dummynet_st: a pipe in debt with nothing queued waits for no event
+
+The fifteenth of the sub-tick release series (opnsense-cake SUBTICK.md),
+after patch 0014 on the main router: with the tick parked, its cpu0 still
+took ~150 timer interrupts a second at idle, about one per packet of the
+house's background traffic (~200 a second through CAKE).
+
+The packet that takes a pipe's credit below zero leaves at once (patch
+0002), and serve_sched() then put the instance in the event heap for when
+the debt is paid, even with nothing left to send: with releases between
+ticks a callout fired for each lone packet only to find the pipe empty and
+mark it idle. Now an instance with nothing queued (si->ni.length, which
+dn_enqueue(), dn_dequeue(), the AQMs' update_stats() and CAKE, FQ-CoDel and
+FQ-PIE keep) notes when it will have paid (idle_time = now + t) instead.
+A packet that comes later finds the pipe idle, as after the event; one
+that comes sooner finds idle_time ahead, so dn_io_locked() keeps the debt,
+serve_sched() sends nothing while credit is below zero, and the instance
+goes in the heap for the same time the event would have had.
+
+The expiry sweep may now free a masked instance still in debt for its last
+packet (at most one packet's time); it was skipped while in the heap.
+net.inet.ip.dummynet.release_idle_debt (default 1; 0: an event as before).
+---
+diff --git a/sys/netpfil/ipfw/ip_dn_io.c b/sys/netpfil/ipfw/ip_dn_io.c
+index babd496..f5a2f8e 100644
+--- a/sys/netpfil/ipfw/ip_dn_io.c
++++ b/sys/netpfil/ipfw/ip_dn_io.c
+@@ -171,6 +171,10 @@ static int dn_unlock_rounds = DN_UNLOCK_ROUNDS;
+ static int dn_keep_tag;
+ /* dummynet_task() parks the tick while there is nothing to do (SUBTICK.md) */
+ int dn_tick_park = 1;
++/* a pipe left in debt with nothing queued notes when it is paid for instead
++ * of an event for it (serve_sched()), so that a lone packet does not wake
++ * dummynet only to find nothing to send */
++static int dn_idle_debt = 1;
+ /* whether dummynet_task() found work on its last run: it parks only after
+  * a run that found none; dn_tq has one thread, so only it reads this */
+ static int dn_tick_was_busy = 1;
+@@ -269,6 +273,9 @@ SYSCTL_ULONG(_net_inet_ip_dummynet, OID_AUTO, staged,
+ SYSCTL_ULONG(_net_inet_ip_dummynet, OID_AUTO, stage_handoffs,
+     CTLFLAG_RD, &dn_stage_handoffs, 0,
+     "Holders that left staged packets to dummynet's thread (cumulative)");
++SYSCTL_INT(_net_inet_ip_dummynet, OID_AUTO, release_idle_debt,
++    CTLFLAG_RWTUN, &dn_idle_debt, 0,
++    "A pipe in debt with nothing queued waits for no event (0: an event)");
+ SYSCTL_PROC(_net_inet_ip_dummynet, OID_AUTO, tick_park,
+     CTLTYPE_INT | CTLFLAG_RWTUN | CTLFLAG_MPSAFE, NULL, 0, sysctl_tick_park,
+     "I", "Stop the tick while dummynet has nothing to release (0: every tick)");
+@@ -864,8 +871,20 @@ serve_sched(struct mq *q, struct dn_sch_inst *si, uint64_t now)
+ 		uint64_t t;
+ 		KASSERT (bw > 0, ("bw=0 and credit<0 ?"));
+ 		t = div64(bw - 1 - si->credit, bw);
+-		si->kflags |= DN_ACTIVE;
+-		heap_insert(&V_dn_cfg.evheap, dn_key(now + t), si);
++		if (dn_idle_debt && si->ni.length == 0) {
++			/*
++			 * Nothing left to send: rather than an event that
++			 * would only mark the pipe idle once it has paid,
++			 * note when that is. A packet that comes before
++			 * then finds the debt (dn_io_locked() skips the
++			 * idle allowance while idle_time is ahead) and
++			 * waits for the same time as from the heap.
++			 */
++			si->idle_time = now + t;
++		} else {
++			si->kflags |= DN_ACTIVE;
++			heap_insert(&V_dn_cfg.evheap, dn_key(now + t), si);
++		}
+ 	}
+ 	if (delay_line_idle && done)
+ 		transmit_event(q, &si->dline, now);
+@@ -948,7 +967,8 @@ dn_io_locked(struct mbuf **m0, int fs_id, int dir, struct ipfw_flow_id *f_id,
+ 	/* compute the initial allowance */
+ 	now = dn_now_us();
+ 	if (si->idle_time < now) {
+-	    /* Do this only on the first packet on an idle pipe. No
++	    /* Do this only on the first packet on an idle pipe (not one
++	     * still paying for its last packet: idle_time ahead). No
+ 	     * io_fast credit: the first packet goes at once anyway
+ 	     * (serve_sched()), and a tick's worth would be a burst. */
+ 	    struct dn_link *p = &fs->sched->link;

@@ -52,6 +52,11 @@ It is beta: tested on the bench and one live firewall.
    the targets' floor become the slot. A late release's batch keeps the
    link's time without the fork's help (phase 4). `link_clock=0` stays
    for comparison.
+8. **No wakeups with nothing to release** (added 2026-11-30, patches
+   0014 and 0015). The tick parks while no vnet has an event in its heap
+   or a staged packet, and a pipe whose only debt is the packet that just
+   left notes when it will have paid rather than queuing an event. See
+   *Parking the idle tick* under Results.
 
 ## Packaging
 
@@ -1515,3 +1520,115 @@ otherwise normal runs (stock and 0008, not reproduced); what makes
 FreeBSD's `re(4)` stop transmitting (every hang had either one saturated
 thread transmitting, "out" rules or the old fork's contention, or
 neither RSS nor 0008).
+
+### Parking the idle tick (2026-11-30)
+
+**Why.** On the main router (OPNsense 26.7.10 in a 4-vCPU Proxmox VM,
+`kern.hz` 1000 as the README advises, sub-tick at 250 µs) cpu0 took
+about 1077 timer interrupts a second at idle against 34–48 on the other
+vCPUs. FreeBSD stops the clock on idle CPUs (`kern.eventtimer.idletick`
+0), but `dummynet_task()` ends with `dn_reschedule()`, which arms the
+tick again whether or not there is anything to release: the stock
+dummynet's behaviour, kept by the fork (design 3). Every tick wakes the
+vCPU and, in a VM, a host core with it. The report behind this was a
+host that never reached a package C-state.
+
+**Patch 0014: the tick parks.** After a run that found no vnet with an
+event in its heap or a staged packet, following a run that found none
+either (so a loaded pipe never tries), `dummynet_task()` leaves
+`dn_timeout` unarmed. It is armed again (`dn_tick_wake()`) when an event
+is left in a heap that nothing else will serve:
+
+- at the tick (`release_us` 0 or the tick), by `dummynet_io()`, since the
+  tick is the release;
+- with releases between ticks, by `dummynet_fine_task()` when it leaves
+  events for later, so the tick is back as the fallback under load, but
+  a lone packet on an idle pipe, released by `dn_fine`, does not wake it;
+- by a packet staged while `dn_uh` is held, for a holder that does not
+  drain the list (a configuration change).
+
+`dn_tick_parked` goes RUNNING → PARKING before the task looks at the
+vnets, PARKING → PARKED once it found nothing, and back to RUNNING
+whenever `dn_timeout` is armed, all under `dn_fine_mtx`. An event is
+left in a heap under that vnet's `dn_uh`: before the task looks at the
+vnet (which then counts as busy) or after (and sees the flag). A staged
+packet is pushed and then the flag read, while the task sets the flag
+and then reads the list, each with a full fence between. Each vnet
+catches `curr_time` up at its first `dummynet_io()` or task run after a
+park (`dn_tick_sync()`, from `dn_park_gen`), for RED's idle time and the
+queues' `q_time`; the catch-up is not counted in `tick_diff`. The expiry
+sweep pauses while parked; nothing is queued then. Sysctls:
+`net.inet.ip.dummynet.tick_park` (1; 0 ticks every tick as before, and
+wakes a parked tick), `tick_parks`, `tick_wakes`.
+
+**Patch 0015: a pipe in debt with nothing queued waits for no event.**
+With 0014 the router's cpu0 still took ~120–150 interrupts a second,
+about one per packet of the house's background traffic (~100–200 a
+second through CAKE). The packet that takes a pipe's credit below zero
+leaves at once (0002), and `serve_sched()` then put the instance in the
+heap for when the debt is paid even with nothing left to send, so
+`dn_fine` fired for each lone packet only to mark the pipe idle. Now an
+instance with `si->ni.length` 0 records `idle_time = now + t` instead.
+A later packet finds the pipe idle, as after the event; an earlier one
+finds `idle_time` ahead, so `dn_io_locked()` keeps the debt,
+`serve_sched()` sends nothing while credit is below zero, and the
+instance goes in the heap for the time the event would have had.
+`si->ni.length` is kept by `dn_enqueue()`/`dn_dequeue()`, the AQMs'
+`update_stats()` and CAKE, FQ-CoDel and FQ-PIE themselves. The expiry
+sweep may now free a masked instance still paying for its last packet
+(at most one packet's time; it was skipped while in the heap).
+`net.inet.ip.dummynet.release_idle_debt` (1; 0: an event as before).
+
+**Bench** (VM 210, 4 vCPUs, `kern.hz` 1000, pipes 50/10 Mbit/s,
+v1.5.17's series plus the patch(es), built against the pinned
+`SRC_COMMIT`; v1.5.17's series alone rebuilds the released
+`dummynet_st.ko` byte for byte there). `test/subtick-park.sh`:
+
+| test | 0014 | 0014 + 0015 |
+|---|---|---|
+| idle, cpu0 timer, parked / `tick_park` 0 | 15 / 1005 per s | 31 / 1002 per s |
+| 10 pings/s through CAKE: cpu0 timer, tick wakes in 10 s | 31/s, 1 | 8/s, 0 |
+| 100 pings/s | 133/s, 41 | 3/s, 0 |
+| restart: parked through 5 s idle, then greedy download, at 250 µs and at the tick | 48 Mbit/s, 0% ping loss | the same |
+| ping under a greedy download, `tick_park` 1 / 0 (medians of two) | 0.48 / 0.49 ms | 0.46 / 0.44 ms |
+
+`debt` (0015): pipes at 1 Mbit/s, 1400-byte UDP paced from the client
+(`test/udppace.py`; Linux `ping` cannot be used, it keeps at most two
+pings outstanding and so paces itself at the pipe's rate), every 20,
+12, 10, 8 and 4 ms, where one datagram takes 11.4 ms to pay for:
+delivered 301/301, 500/500, 530/600, 530/751 and 592/1501 at 0.56,
+0.94, 0.98, 0.98 and 0.98 Mbit/s, identical to the packet with
+`release_idle_debt` 1 and 0 in all 20 runs. `subtick-stress.sh`
+(toggle, swap, cycles 8 of 8, bounds, coalesce, handoff; pause skipped
+without access to the Proxmox host) passes with both, 0 check errors.
+
+**Main router** (2026-11-30; the module replaced in place, loaded by
+os-cake's shaper reload, status usable and current):
+
+| | cpu0 timer at idle |
+|---|---|
+| 1.5.17 | 1076/s |
+| 0014, `tick_park` 0 / 1 | 1061/s / 135–166/s |
+| 0014 + 0015, `release_idle_debt` 0 / 1 | 89/s / 44–55/s |
+
+At 2 Gbit/s (`bench-kit` `satg.sh`) download and upload alone held 1922
+Mbit/s; both ways at once, `tick_park` 0/1/0/1 in 40 s runs against the
+same servers gave 1699/1716/1718/1725 down, 1916 up, core0 about 49%,
+the same. The host's KVM tracepoints (10–20 s samples of the VM) went
+from ~1290 vCPU wakeups a second to 353, timer fires from ~1000 to 69 and
+IPIs between vCPUs from 345 to 87, but the last step was mostly not
+dummynet: a once-a-second shell monitor on the router (`igcmon.sh`, a
+link-drop watch) started ~30 processes a second, whose startup CPUID
+probes (415 exits a second) and exit TLB shootdowns (~20 broadcast IPIs
+a second) went with it. The host still reached no package C-state; with
+no single source left among its VMs and containers, and Optane drives
+whose 10 µs latency limit caps it at PC2, there was no power to win on
+that host. What stays
+is less work at idle: half the router VM's CPU time, and no wakeups of
+the shaper's CPU between packets.
+
+**Not tested:** RED's idle decay across a park (RED is not used with
+CAKE; `dn_tick_sync()` keeps `curr_time` as the tick would have);
+FQ-CoDel and the other schedulers with parking (only CAKE pipes; the
+AQMs measure sojourn on uptime since 0004, so a park should not touch
+them); the bench's `pause` test.
