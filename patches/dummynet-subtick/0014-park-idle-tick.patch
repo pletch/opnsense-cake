@@ -1,0 +1,362 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: pletch <17855860+pletch@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 22:00:00 -0500
+Subject: [PATCH] dummynet_st: the tick parks while there is nothing to release
+
+The fourteenth of the sub-tick release series (opnsense-cake SUBTICK.md),
+from an idle-power report: an OPNsense VM on Proxmox kept its host out of
+the deep package C-states, and its cpu0 took ~1077 timer interrupts a
+second at idle against 34-48 on the other vCPUs (kern.hz 1000, idle ticks
+off). dummynet_task() arms dn_timeout again at every tick whether or not
+it has anything to do, the stock dummynet's behaviour, kept by the fork.
+
+Now dummynet_task() leaves dn_timeout unarmed after a run that found no
+vnet with an event in its heap or a staged packet, following a run that
+found none either (so under load it does not try). It comes back
+(dn_tick_wake()) when an event is left in a heap and nothing else will
+serve it: at the tick (release_us 0 or the tick), by dummynet_io(); with
+releases between ticks, by dummynet_fine_task() when it leaves events for
+later, so that a packet on an idle pipe, which puts its instance in the
+heap until paid for, does not wake it. A packet staged while dn_uh is
+held wakes it, for a holder that does not drain (a configuration change).
+The flag and the heap or staged list are each read after the other is
+written, under dn_uh or with a full fence between, so no event is left
+with the tick parked.
+
+Each vnet catches curr_time up after a park (dn_tick_sync(), at the first
+dummynet_io() or task run): RED's idle time and the queues' q_time read
+it. The expiry sweep pauses while parked; nothing is queued then.
+net.inet.ip.dummynet.tick_park (default 1; 0 ticks as before, and wakes a
+parked tick), tick_parks and tick_wakes count.
+---
+diff --git a/sys/netpfil/ipfw/ip_dn_io.c b/sys/netpfil/ipfw/ip_dn_io.c
+index 42ef6c3..babd496 100644
+--- a/sys/netpfil/ipfw/ip_dn_io.c
++++ b/sys/netpfil/ipfw/ip_dn_io.c
+@@ -169,6 +169,26 @@ static int dn_unlock_rounds = DN_UNLOCK_ROUNDS;
+  * output.
+  */
+ static int dn_keep_tag;
++/* dummynet_task() parks the tick while there is nothing to do (SUBTICK.md) */
++int dn_tick_park = 1;
++/* whether dummynet_task() found work on its last run: it parks only after
++ * a run that found none; dn_tq has one thread, so only it reads this */
++static int dn_tick_was_busy = 1;
++
++static int
++sysctl_tick_park(SYSCTL_HANDLER_ARGS)
++{
++	int error, value;
++
++	value = dn_tick_park;
++	error = sysctl_handle_int(oidp, &value, 0, req);
++	if (error != 0 || req->newptr == NULL)
++		return (error);
++	dn_tick_park = value != 0;
++	if (value == 0)
++		dn_tick_wake();	/* the tick runs every tick again */
++	return (0);
++}
+ 
+ static int
+ sysctl_release_us(SYSCTL_HANDLER_ARGS)
+@@ -249,6 +269,14 @@ SYSCTL_ULONG(_net_inet_ip_dummynet, OID_AUTO, staged,
+ SYSCTL_ULONG(_net_inet_ip_dummynet, OID_AUTO, stage_handoffs,
+     CTLFLAG_RD, &dn_stage_handoffs, 0,
+     "Holders that left staged packets to dummynet's thread (cumulative)");
++SYSCTL_PROC(_net_inet_ip_dummynet, OID_AUTO, tick_park,
++    CTLTYPE_INT | CTLFLAG_RWTUN | CTLFLAG_MPSAFE, NULL, 0, sysctl_tick_park,
++    "I", "Stop the tick while dummynet has nothing to release (0: every tick)");
++SYSCTL_ULONG(_net_inet_ip_dummynet, OID_AUTO, tick_parks,
++    CTLFLAG_RD, &dn_tick_parks, 0, "Times the idle tick stopped (cumulative)");
++SYSCTL_ULONG(_net_inet_ip_dummynet, OID_AUTO, tick_wakes,
++    CTLFLAG_RD, &dn_tick_wakes, 0,
++    "Times a stopped tick started again (cumulative)");
+ SYSCTL_INT(_net_inet_ip_dummynet, OID_AUTO, release_keep_tag,
+     CTLFLAG_RWTUN, &dn_keep_tag, 0,
+     "Released in packets pass ipfw on output at once (one_pass)");
+@@ -677,6 +705,47 @@ dn_arm_top(void)
+ 		dn_fine_arm(HEAP_TOP(&V_dn_cfg.evheap)->key);
+ }
+ 
++/*
++ * As dn_arm_top(), and wake the tick if it parks or has parked: an event
++ * in the heap needs it, as the release when dn_release() is the tick, and
++ * as the fallback for a late wakeup otherwise, once dn_fine has served the
++ * events due and left more (dummynet_fine_task()).
++ */
++static void
++dn_arm_top_wake(void)
++{
++	dn_arm_top();
++	if (V_dn_cfg.evheap.elements > 0 &&
++	    dn_tick_parked != DN_TICK_RUNNING)
++		dn_tick_wake();
++}
++
++/*
++ * After the tick has parked, catch curr_time up with the ticks it did not
++ * count, as dummynet_task() would have: RED's idle time and the queues'
++ * q_time read it. Not counted in tick_diff, which is for late ticks.
++ */
++static void
++dn_tick_sync(void)
++{
++	struct timeval t;
++	int64_t us;
++	u_int gen;
++
++	DN_BH_LOCK_ASSERT();
++	gen = atomic_load_acq_int(&dn_park_gen);
++	if (V_dn_cfg.park_gen == gen)
++		return;
++	V_dn_cfg.park_gen = gen;
++	getmicrouptime(&t);
++	us = (int64_t)(t.tv_sec - V_dn_cfg.prev_t.tv_sec) * 1000000 +
++	    (t.tv_usec - V_dn_cfg.prev_t.tv_usec);
++	if (us >= tick) {
++		V_dn_cfg.curr_time += us / tick;
++		V_dn_cfg.prev_t = t;
++	}
++}
++
+ /*
+  * Fetch packets from the delay line which are due now. If there are
+  * leftover packets, reinsert the delay line in the heap.
+@@ -841,6 +910,7 @@ dn_io_locked(struct mbuf **m0, int fs_id, int dir, struct ipfw_flow_id *f_id,
+ 	uint64_t now;
+ 
+ 	DN_BH_LOCK_ASSERT();
++	dn_tick_sync();
+ 	V_dn_cfg.io_pkt++;
+ 	/* XXX locate_flowset could be optimised with a direct ref. */
+ 	fs = dn_ht_find(V_dn_cfg.fshash, fs_id, 0, NULL);
+@@ -894,7 +964,17 @@ dn_io_locked(struct mbuf **m0, int fs_id, int dir, struct ipfw_flow_id *f_id,
+ 	}
+ 	/* pass through scheduler and delay line */
+ 	n = serve_sched(NULL, si, now);
+-	dn_arm_top();
++	/*
++	 * Releases between ticks: dn_fine serves this event, and wakes the
++	 * tick if it leaves more (dummynet_fine_task()), so a packet on an
++	 * idle pipe, which puts its instance in the heap until it has paid
++	 * for it, does not wake a parked tick. At the tick, the tick is the
++	 * release.
++	 */
++	if (dn_release() < tick)
++		dn_arm_top();
++	else
++		dn_arm_top_wake();
+ 
+ 	/* optimization -- pass it back to ipfw for immediate send */
+ 	/* XXX Don't call dummynet_send() if scheduler return the packet
+@@ -1024,8 +1104,14 @@ dummynet_task(void *context, int pending)
+ 	struct timeval t;
+ 	struct mq q = { NULL, NULL }; /* queue to accumulate results */
+ 	struct epoch_tracker et;
++	int park, busy = 0;
+ 
+ 	VNET_ITERATOR_DECL(vnet_iter);
++	/* park only after a run that found nothing to do: under load, no
++	 * attempt, and no wakeups from packets meanwhile */
++	park = dn_tick_park != 0 && dn_tick_was_busy == 0;
++	if (park)
++		dn_tick_park_begin();
+ 	VNET_LIST_RLOCK();
+ 	NET_EPOCH_ENTER(et);
+ 
+@@ -1039,6 +1125,7 @@ dummynet_task(void *context, int pending)
+ 		}
+ 
+ 		DN_BH_WLOCK();
++		dn_tick_sync();
+ 		dn_drain_staged(&q);
+ 
+ 		/* Update number of lost(coalesced) ticks. */
+@@ -1084,7 +1171,11 @@ dummynet_task(void *context, int pending)
+ 			dn_drain_queue();
+ 		}
+ 		dn_arm_top();
+-		dn_unlock(&q);
++		if (V_dn_cfg.evheap.elements > 0)
++			busy = 1;
++		dn_unlock(&q);	/* a full fence before it reads staged */
++		if (V_dn_cfg.staged != NULL)
++			busy = 1;
+ 		if (q.head != NULL)
+ 			dummynet_send(q.head);
+ 
+@@ -1093,8 +1184,12 @@ dummynet_task(void *context, int pending)
+ 	NET_EPOCH_EXIT(et);
+ 	VNET_LIST_RUNLOCK();
+ 
+-	/* Schedule our next run. */
+-	dn_reschedule();
++	/* Schedule our next run, unless there is nothing to do. */
++	dn_tick_was_busy = busy;
++	if (park && !busy)
++		dn_tick_park_commit();
++	else
++		dn_reschedule();
+ }
+ 
+ /*
+@@ -1126,6 +1221,7 @@ dummynet_fine_task(void *context, int pending)
+ 			continue;
+ 		}
+ 		DN_BH_WLOCK();
++		dn_tick_sync();
+ 		dn_drain_staged(&q);
+ 		staged = q.count;
+ 		now = dn_now_us();
+@@ -1140,7 +1236,7 @@ dummynet_fine_task(void *context, int pending)
+ 			if (late > (uint64_t)dn_release())
+ 				dn_rel_catchups++;
+ 		}
+-		dn_arm_top();
++		dn_arm_top_wake();
+ 		dn_unlock(&q);
+ 		if (q.head != NULL)
+ 			dummynet_send(q.head);
+@@ -1364,10 +1460,17 @@ dummynet_io(struct mbuf **m0, struct ip_fw_args *fwa)
+ 			} while (!atomic_cmpset_rel_ptr(
+ 			    (volatile uintptr_t *)&V_dn_cfg.staged,
+ 			    (uintptr_t)head, (uintptr_t)m));
+-			/* against dn_unlock()'s release then look */
++			/* against dn_unlock()'s release then look, and
++			 * dn_tick_park_begin()'s flag then look */
+ 			atomic_thread_fence_seq_cst();
+-			if (!mtx_trylock(&V_dn_cfg.uh_mtx))
+-				return (0);	/* the holder will see it */
++			if (!mtx_trylock(&V_dn_cfg.uh_mtx)) {
++				/* the holder will see it, unless it does
++				 * not drain (a configuration change): then
++				 * the tick does, which must be running */
++				if (dn_tick_parked != DN_TICK_RUNNING)
++					dn_tick_wake();
++				return (0);
++			}
+ 			dn_unlock(&send);
+ 			if (send.head != NULL)
+ 				dummynet_send(send.head);
+diff --git a/sys/netpfil/ipfw/ip_dn_private.h b/sys/netpfil/ipfw/ip_dn_private.h
+index 3b2a582..8316a78 100644
+--- a/sys/netpfil/ipfw/ip_dn_private.h
++++ b/sys/netpfil/ipfw/ip_dn_private.h
+@@ -162,6 +162,7 @@ struct dn_parms {
+ 	/* ticks and other stuff */
+ 	uint64_t	curr_time;
+ 	uint64_t	now_us;		/* the pipes' clock, us of uptime */
++	u_int		park_gen;	/* dn_park_gen when curr_time was last caught up */
+ 	/* packets that arrived while dn_uh was held, newest first,
+ 	 * linked by m_nextpkt: whoever holds it enqueues them */
+ 	struct mbuf * volatile staged;
+@@ -446,6 +447,17 @@ void dn_reschedule(void);
+ void dn_fine_arm(uint64_t);
+ uint64_t dn_fine_take(void);
+ void dn_fine_kick(void);
++/* parking the idle tick (dn_tick_park_begin()) */
++#define DN_TICK_RUNNING	0	/* dn_timeout armed, or dummynet_task() running */
++#define DN_TICK_PARKING	1	/* dummynet_task() parks it unless woken */
++#define DN_TICK_PARKED	2	/* not armed: nothing to do */
++extern int dn_tick_park;	/* net.inet.ip.dummynet.tick_park */
++extern volatile u_int dn_tick_parked;
++extern volatile u_int dn_park_gen;
++extern u_long dn_tick_parks, dn_tick_wakes;
++void dn_tick_park_begin(void);
++void dn_tick_park_commit(void);
++void dn_tick_wake(void);
+ #ifdef CAKE_DEBUG
+ extern u_long dn_fine_merged;
+ #endif
+diff --git a/sys/netpfil/ipfw/ip_dummynet.c b/sys/netpfil/ipfw/ip_dummynet.c
+index b7b3d91..119ef66 100644
+--- a/sys/netpfil/ipfw/ip_dummynet.c
++++ b/sys/netpfil/ipfw/ip_dummynet.c
+@@ -212,9 +212,77 @@ dn_reschedule(void)
+ {
+ 
+ 	mtx_lock_spin(&dn_fine_mtx);
+-	if (dn_gone == 0)
++	if (dn_gone == 0) {
++		dn_tick_parked = DN_TICK_RUNNING;
+ 		callout_reset_sbt(&dn_timeout, tick_sbt, 0, dummynet, NULL,
+ 		    C_HARDCLOCK | C_DIRECT_EXEC);
++	}
++	mtx_unlock_spin(&dn_fine_mtx);
++}
++
++/*
++ * Parking the idle tick (SUBTICK.md). With nothing in any vnet's event
++ * heap and nothing staged, the tick has nothing to release, and arming it
++ * again only wakes a CPU every tick (in a VM, the host's as well), which
++ * keeps an idle machine out of its deep sleep states. So dummynet_task()
++ * leaves dn_timeout unarmed then, and whoever leaves an event in a heap or
++ * stages a packet afterwards arms it again (dn_tick_wake()).
++ *
++ * Under dn_fine_mtx, as the callouts: dn_tick_parked goes from RUNNING to
++ * PARKING before dummynet_task() looks at the vnets, to PARKED once it
++ * found nothing to do in any, and back to RUNNING whenever dn_timeout is
++ * armed. A dummynet_io() or release that leaves an event in a heap does
++ * so under that vnet's dn_uh: before dummynet_task() looks at the vnet,
++ * which then counts as busy, or after, when it sees PARKING or PARKED
++ * and wakes the tick. A staged packet is pushed, then the flag read, and
++ * dummynet_task() sets the flag, then reads the list, each with a full
++ * fence between. dn_park_gen counts the parks, for each vnet to catch
++ * its curr_time up after one (dn_tick_sync()).
++ */
++volatile u_int	dn_tick_parked;		/* DN_TICK_* */
++volatile u_int	dn_park_gen;
++u_long		dn_tick_parks;		/* times the tick parked */
++u_long		dn_tick_wakes;		/* times a parked tick was woken */
++
++void
++dn_tick_park_begin(void)
++{
++
++	mtx_lock_spin(&dn_fine_mtx);
++	if (dn_tick_parked == DN_TICK_RUNNING)
++		dn_tick_parked = DN_TICK_PARKING;
++	mtx_unlock_spin(&dn_fine_mtx);
++	/* against dummynet_io()'s push then look */
++	atomic_thread_fence_seq_cst();
++}
++
++/* nothing to do anywhere: leave dn_timeout unarmed, unless woken since */
++void
++dn_tick_park_commit(void)
++{
++
++	mtx_lock_spin(&dn_fine_mtx);
++	if (dn_tick_parked == DN_TICK_PARKING && dn_gone == 0) {
++		dn_tick_parked = DN_TICK_PARKED;
++		atomic_add_rel_int(&dn_park_gen, 1);
++		dn_tick_parks++;
++	}
++	mtx_unlock_spin(&dn_fine_mtx);
++}
++
++/* arm dn_timeout again, if dummynet_task() parks or has parked it */
++void
++dn_tick_wake(void)
++{
++
++	mtx_lock_spin(&dn_fine_mtx);
++	if (dn_tick_parked != DN_TICK_RUNNING && dn_gone == 0) {
++		if (dn_tick_parked == DN_TICK_PARKED)
++			dn_tick_wakes++;
++		dn_tick_parked = DN_TICK_RUNNING;
++		callout_reset_sbt(&dn_timeout, tick_sbt, 0, dummynet, NULL,
++		    C_HARDCLOCK | C_DIRECT_EXEC);
++	}
+ 	mtx_unlock_spin(&dn_fine_mtx);
+ }
+ /*----- end of callout hooks -----*/
+@@ -2658,6 +2726,7 @@ ip_dn_vnet_init(void)
+ 
+ 	/* Initialize curr_time adjustment mechanics. */
+ 	getmicrouptime(&V_dn_cfg.prev_t);
++	V_dn_cfg.park_gen = dn_park_gen;
+ 
+ 	V_dn_cfg.init_done = 1;
+ }
