@@ -16,6 +16,10 @@
 #            waking it (release_us 250), then a download wakes it: tick_diff,
 #            dummynet's count of late ticks, must gain under 200 (it gained
 #            every parked tick before 0014 resynced on a wake)
+#   clock    dummynet's clock (curr_time, which RED's idle time reads)
+#            keeps time while the tick is parked: 6 s of pings at 10/s that
+#            do not wake it must move it by 85-105% of the wall time in
+#            ticks (before the fix it moved at the first packet only)
 #   debt     (patch 0015) pipes at 1 Mbit/s, paced 1400-byte UDP
 #            (udppace.py; ping paces itself) every 20 and 12 ms (each after
 #            the last is paid for: all delivered), 10 ms (each finds the last
@@ -33,7 +37,7 @@ set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
 . "${HERE}/bench.sh"
 KO=${KO:?KO: a dummynet_st.ko with tick_park, on the router}
-TESTS=${TESTS:-idle sparse restart tickdiff debt ab}
+TESTS=${TESTS:-idle sparse restart tickdiff clock debt ab}
 DN=net.inet.ip.dummynet
 fails=0
 
@@ -132,6 +136,22 @@ if want tickdiff; then
 	t1=$(opn "sysctl -n $DN.tick_diff")
 	[ $((t1 - t0)) -lt 200 ] && [ "${m:-0}" -ge 45 ] && ok=1 || ok=0
 	result tickdiff $ok "tick_diff +$((t1 - t0)) over ~13 s (parked, pings, download ${m} Mbit/s)"
+fi
+
+if want clock; then
+	echo "== clock"
+	opn "sysctl -q $DN.release_us=250 $DN.tick_park=1" >/dev/null; sleep 3
+	# one packet first: a parked clock is only brought up to date by one
+	cli "sudo ip netns exec cli ping -n -q -c 1 10.10.2.2 >/dev/null 2>&1"
+	set -- $(opn "sysctl -n $DN.curr_time $DN.tick_wakes")
+	c0=$1 w0=$2 s0=$(date +%s.%N)
+	cli "sudo ip netns exec cli ping -n -q -c 60 -i 0.1 10.10.2.2 >/dev/null 2>&1"
+	set -- $(opn "sysctl -n $DN.curr_time $DN.tick_wakes")
+	c1=$1 w1=$2 s1=$(date +%s.%N)
+	want=$(awk -v a="$s0" -v b="$s1" -v h="$HZ" 'BEGIN { printf "%d", (b - a) * h }')
+	got=$((c1 - c0))
+	ok=$(awk -v g=$got -v w=$want -v k=$((w1 - w0)) 'BEGIN { print (g > w * 0.85 && g < w * 1.05 && k <= 5) ? 1 : 0 }')
+	result clock "$ok" "curr_time +$got over ~$want ticks of wall time with the tick parked (wakes +$((w1 - w0)), pings at 10/s)"
 fi
 
 if want debt; then

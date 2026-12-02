@@ -1641,8 +1641,32 @@ download): +6125 before, +0 after; on the router +57,639 a minute at idle
 before, −6 after. The rest of `subtick-park.sh` and `subtick-stress.sh`
 pass again with the fix.
 
-**Not tested:** RED's idle decay across a park (RED is not used with
-CAKE; `dn_tick_sync()` keeps `curr_time` as the tick would have);
+**RED's clock, from a review of the above** (2026-12-02). The fix
+resynced `curr_time` when the tick woke, but between the first packet
+after a park and the wake it still stood still: with releases between
+ticks, light traffic does not wake the tick, so on the router it could
+stop for a second or more. RED is its last reader that matters: a queue
+that empties is stamped with `curr_time`, and the next packet decays
+RED's average by the ticks since (`red_drops()`). Once a packet had
+passed in that window, every later one saw no idle time, and RED's
+average, and so its drop probability, stuck until the tick woke. Now,
+while the tick is parked, every `dn_tick_sync()` (each `dummynet_io()`
+and release between ticks) adds the whole ticks since `prev_t` and moves
+`prev_t` on by as many, keeping the part of a tick left over.
+`net.inet.ip.dummynet.curr_time` shows the clock (read only).
+`subtick-park.sh` `clock`: one packet to bring a parked clock up to
+date, then 6 s of pings at 10/s that do not wake the tick: `curr_time`
++0 with the old condition, +6232 and +6255 for 6229 and 6260 ticks of
+wall time with the fix. On the router: +60,004 in 60 s, `tick_diff`
++34, with the tick woken 72 times. A black-box test of RED itself (a
+1 Mbit/s WF2Q+ pipe with a RED queue, an overload, then sparse
+datagrams; FIFO ignores a queue's RED settings) showed no difference
+with or without the fix at any of the parameters tried: after the
+overload RED's average was below or barely above `min_th`, where a
+stuck average changes little, so the clock test stands in for it.
+
+**Not tested:** RED's drop decisions across a park (see above; the
+clock they read is tested);
 FQ-CoDel and the other schedulers with parking (only CAKE pipes; the
 AQMs measure sojourn on uptime since 0004, so a park should not touch
 them); the bench's `pause` test.
