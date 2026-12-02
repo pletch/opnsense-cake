@@ -1627,6 +1627,20 @@ that host. What stays
 is less work at idle: half the router VM's CPU time, and no wakeups of
 the shaper's CPU between packets.
 
+**Soak, first day** (2026-12-01, ~20 h on the router): clean (0 dummynet
+drops in 19 million packets, no dmesg findings, ~89,000 parks, each
+woken), but `tick_diff` had grown by 72.9 million, about every parked
+tick. `dn_tick_sync()` caught `curr_time` up at the first `dummynet_io()`
+after a park, and with releases between ticks the tick could stay parked
+for seconds after that; its first run then took the whole gap as late
+ticks. `curr_time` came out right, but the README's late-tick check read
+as permanent lateness. `dn_tick_wake()` now bumps `dn_park_gen` too, so
+the tick's first run after a wake resyncs. `subtick-park.sh` `tickdiff`
+(park, 6 s of pings that reach dummynet without waking the tick, then a
+download): +6125 before, +0 after; on the router +57,639 a minute at idle
+before, −6 after. The rest of `subtick-park.sh` and `subtick-stress.sh`
+pass again with the fix.
+
 **Not tested:** RED's idle decay across a park (RED is not used with
 CAKE; `dn_tick_sync()` keeps `curr_time` as the tick would have);
 FQ-CoDel and the other schedulers with parking (only CAKE pipes; the

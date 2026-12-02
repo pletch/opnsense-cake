@@ -9,9 +9,13 @@
 #            the tick must stay parked (few tick_wakes), as a packet on an
 #            idle pipe is released by dn_fine, not the tick
 #   restart  at release_us 250 and at the tick (0: the tick is the
-#            release, so packets must wake it): the tick parks during 5 s
-#            of idle (tick_parks rises), then a greedy download must get
-#            45 of the 50 Mbit/s and a ping under it must lose nothing
+#            release, so packets must wake it): parked through 5 s of idle
+#            (cpu0's timer well below kern.hz), then a greedy download must
+#            get 45 of the 50 Mbit/s and a ping under it must lose nothing
+#   tickdiff the tick parks, 6 s of pings at 10/s reach dummynet without
+#            waking it (release_us 250), then a download wakes it: tick_diff,
+#            dummynet's count of late ticks, must gain under 200 (it gained
+#            every parked tick before 0014 resynced on a wake)
 #   debt     (patch 0015) pipes at 1 Mbit/s, paced 1400-byte UDP
 #            (udppace.py; ping paces itself) every 20 and 12 ms (each after
 #            the last is paid for: all delivered), 10 ms (each finds the last
@@ -29,7 +33,7 @@ set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
 . "${HERE}/bench.sh"
 KO=${KO:?KO: a dummynet_st.ko with tick_park, on the router}
-TESTS=${TESTS:-idle sparse restart debt ab}
+TESTS=${TESTS:-idle sparse restart tickdiff debt ab}
 DN=net.inet.ip.dummynet
 fails=0
 
@@ -116,6 +120,18 @@ if want restart; then
 	done
 	opn "sysctl -q $DN.release_us=250" >/dev/null
 	result restart $ok "$d"
+fi
+
+if want tickdiff; then
+	echo "== tickdiff"
+	opn "sysctl -q $DN.release_us=250 $DN.tick_park=1" >/dev/null; sleep 3
+	t0=$(opn "sysctl -n $DN.tick_diff")
+	cli "sudo ip netns exec cli ping -n -q -c 60 -i 0.1 10.10.2.2 >/dev/null 2>&1"
+	m=$(downrate 3)
+	sleep 2
+	t1=$(opn "sysctl -n $DN.tick_diff")
+	[ $((t1 - t0)) -lt 200 ] && [ "${m:-0}" -ge 45 ] && ok=1 || ok=0
+	result tickdiff $ok "tick_diff +$((t1 - t0)) over ~13 s (parked, pings, download ${m} Mbit/s)"
 fi
 
 if want debt; then
