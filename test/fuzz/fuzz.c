@@ -144,6 +144,35 @@ static struct cake_host_stats *hs_seen[2];
 static uint32_t hs_tins;
 static uint64_t hs_base[2][CAKE_MAX_TINS][4], tin_pre[CAKE_MAX_TINS][4];
 static unsigned long host_checks;
+static unsigned long l2_nonip_checks;
+
+/*
+ * A layer-2 frame whose ethertype is not IP or IPv6 goes to host hash 0 in
+ * the classifier (cake_ip_off() < 0), so the per-host counters must not
+ * read addresses from it either: cake_host_addrs() reports version 0.
+ * The ethertype is read here from the bytes, not through cake_ip_off().
+ */
+static void
+l2_addr_check(struct mbuf *m)
+{
+	const uint8_t *p = mtod(m, const uint8_t *);
+	int off = dn_tag_get(m)->iphdr_off;
+	struct cake_addrs a;
+	uint16_t type;
+
+	if (off == 0)
+		return;
+	if (off >= 2 && m->m_len >= off) {
+		type = p[off - 2] << 8 | p[off - 1];
+		if (type == 0x0800 || type == 0x86dd)
+			return;
+	}
+	l2_nonip_checks++;
+	memset(&a, 0xa5, sizeof(a));
+	cake_host_addrs(m, &a);
+	if (a.ver != 0)
+		fuzz_fail("non-IP layer-2 frame got host addresses");
+}
 
 static void
 tin_counts(uint64_t c[CAKE_MAX_TINS][4])
@@ -248,6 +277,7 @@ serve(void)
 static void
 round_run(int npkts)
 {
+	struct mbuf *m;
 	int i;
 
 	configure();
@@ -270,7 +300,11 @@ round_run(int npkts)
 #ifndef CAKE_UPSTREAM
 		tin_counts(tin_pre);
 #endif
-		cake_enqueue(&si->_si, NULL, packet());
+		m = packet();
+#ifndef CAKE_UPSTREAM
+		l2_addr_check(m);
+#endif
+		cake_enqueue(&si->_si, NULL, m);
 #ifndef CAKE_UPSTREAM
 		host_rebase();
 		if (i % 256 == 0)
@@ -549,6 +583,8 @@ main(int argc, char **argv)
 	    cake_check_errors);
 #ifndef CAKE_UPSTREAM
 	printf("  per-host counter sums checked %lu times\n", host_checks);
+	printf("  non-IP layer-2 frames checked for no host address %lu times\n",
+	    l2_nonip_checks);
 #endif
 	printf("  kinds tcp %lu udp %lu icmp %lu fragment %lu random %lu\n",
 	    kinds[0] + kinds[1] + kinds[2] + kinds[3] + kinds[4] + kinds[5] +
