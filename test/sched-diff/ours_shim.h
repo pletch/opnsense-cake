@@ -34,6 +34,9 @@ static inline uint32_t be32dec(const void *p)
 { const uint8_t *b = p; return ((uint32_t)b[0] << 24) | (b[1] << 16) | (b[2] << 8) | b[3]; }
 #define __predict_false(x)	(x)
 #define __predict_true(x)	(x)
+/* the per-host counters' sysctl generation (atomic(9)) */
+#define atomic_load_int(p)	__atomic_load_n((p), __ATOMIC_RELAXED)
+#define atomic_load_acq_int(p)	__atomic_load_n((p), __ATOMIC_ACQUIRE)
 #define __inline	inline
 #define D(fmt, ...)	fprintf(stderr, "%s: " fmt "\n", __func__, ##__VA_ARGS__)
 #define SEQ_LT(a, b)	((int32_t)((a) - (b)) < 0)

@@ -349,6 +349,39 @@ tests and their results are in [VERIFICATION.md](VERIFICATION.md).
   counted again once the locks are held and the allocation is retried if
   they no longer fit, so instances created meanwhile are never left out
   (1.3.3 allowed a fixed margin).
+- **Per-host counters** (`net.inet.ip.dummynet.cake.host_stats=1`, off by
+  default; plugin build only, the upstream variant is unchanged). sch_cake
+  has none; its host table only counts bulk flows. With host isolation
+  (dual-srchost, dual-dsthost, triple-isolate) each host slot of each tin
+  gets packets and bytes sent, drops and ECN marks, counted where the tin
+  counts them (`cake_update_stats` for every drop, `cake_flow_dequeue` for
+  sends and marks), so a tin's hosts add up to it; a filtered ACK is taken
+  back out of its host's drops, as it is out of the tin's (it is in
+  `ack_drops` only). They live in their own array per isolated direction (64
+  bytes a slot, at most 8 tins x 1024 slots), allocated by an instance on
+  its next packet after the sysctl changes; off, the cost is a few NULL
+  tests and one integer compare per packet. The sysctl runs without Giant:
+  it stores the value, then bumps a generation with release semantics, and
+  an instance reads the generation (acquire) before the value. A slot's
+  counters are its current host's: they start again, with the address
+  recorded, when another host takes the slot over (gen counts them), and the
+  old ones are added to the tin's `retired` entry; new tables with the same
+  tin count (a change of flows or isolation) add the old counts to the new
+  `retired` entries, another tin count starts them again. A host whose set
+  of slots is full shares another host's slot, as for the bulk counts, and
+  is counted in it (`shared`). The stats sysctl prints a `host <address> fmt
+  1 ...` line per slot in use after the tin lines; the address field is
+  never a number, so readers that skip lines with a non-numeric value see
+  the tin lines only, as before. The same holds for the other two kinds of
+  host line: a slot that only saw non-IP packets has `-` for the address,
+  and a tin's retired entry reads `host retired fmt 1 sched S inst I tin T
+  slot - dir src|dst gen 0 pkts ... shared ...`, with `retired` in place of
+  the address and `-` as the slot, so no host line is ever entirely numeric.
+  Host lines go only to a reader with `PRIV_NETINET_DUMMYNET` (as dnctl
+  needs: root, or root of a vnet jail, which sees its own vnet's instances
+  only); other readers get the tin lines alone. The fuzzer turns them on and
+  off at random and checks the sums every 256 packets and at the end of each
+  round; CI fails if no sum was checked.
 - **Packet ownership.** All callbacks run under dummynet's lock
   (`DN_BH_WLOCK`, held by `dummynet_io`, `dummynet_task`, `config_sched` and
   the delete paths), so each packet is in exactly one place at a time. Every

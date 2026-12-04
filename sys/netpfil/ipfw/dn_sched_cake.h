@@ -220,6 +220,27 @@ struct cake_host {
 	uint32_t	dsthost_bulk;	/* bulk flows to this host */
 };
 
+#ifndef CAKE_UPSTREAM
+/*
+ * Per-host counters, kept only while net.inet.ip.dummynet.cake.host_stats
+ * is 1: one per host slot of each tin, in a separate array per isolated
+ * direction (src, dst), so the host table itself is unchanged. A slot's
+ * counters start from zero when it gets a new host (gen counts how many
+ * it has had); what the old host had is added to its tin's "retired"
+ * entry, after the slots, so the hosts and retired add up to the tin.
+ */
+struct cake_host_stats {
+	uint64_t	tx_pkts;	/* dequeued and sent */
+	uint64_t	tx_bytes;
+	uint64_t	drops;		/* every drop the tin counts */
+	uint64_t	ecn_marks;
+	uint64_t	shared;		/* packets of other hosts sharing it */
+	uint32_t	gen;		/* hosts the slot has had, 0: none */
+	uint8_t		ver;		/* IP version of addr, 0: unknown */
+	uint8_t		addr[16];
+};
+#endif
+
 /* list of flows */
 TAILQ_HEAD(cake_flow_list, cake_flow);
 
@@ -263,6 +284,8 @@ struct cake_tin {
 struct cake_stash {
 	struct cake_flow *flows;	/* NULL: nothing kept */
 	struct cake_host *hosts;
+	struct cake_host_stats *hstats[2];
+	uint32_t	hstats_gen;
 	uint32_t	*overflow_heap;
 	uint32_t	overflow_timeout;
 	struct cake_tin	tins[CAKE_MAX_TINS];
@@ -300,6 +323,14 @@ struct cake_si {
 
 	struct cake_flow *flows; /* tin_cnt * flows_cnt flows */
 	struct cake_host *hosts; /* tin_cnt * flows_cnt host slots */
+#ifndef CAKE_UPSTREAM
+	/*
+	 * per-host counters (src, dst), NULL while off or not isolated:
+	 * tin_cnt * flows_cnt slots, then tin_cnt retired entries
+	 */
+	struct cake_host_stats *hstats[2];
+	uint32_t hstats_gen;	/* cake_host_stats_gen they follow */
+#endif
 	/*
 	 * the overflow drop's max-heap of flow backlogs: one entry per flow
 	 * of each of CAKE_MAX_TINS tins, (flow << 3) | tin, kept up to date

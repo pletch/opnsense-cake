@@ -121,7 +121,131 @@ configure(void)
 	cfg->interval = cfg->target * (1 + rnd(40));
 	sched.s.link.bandwidth = rates[rnd(sizeof(rates) / sizeof(rates[0]))];
 	sched.c.gen++;
+#ifndef CAKE_UPSTREAM
+	/* per-host counters on or off, picked up by the next packet */
+	if (rnd(2)) {
+		cake_host_stats = rnd(2);
+		cake_host_stats_gen++;
+	}
+#endif
 }
+
+#ifndef CAKE_UPSTREAM
+/*
+ * The per-host counters of each isolated direction, hosts and retired
+ * entries, must add up to their tin's packets, bytes, drops and marks
+ * since that direction's array was allocated. An array is allocated (or
+ * replaced, with new tables) by an enqueue or a dequeue, before it counts
+ * anything, so the tin counters from just before that call are the
+ * baseline; but new tables with the same tin count carry the old counts
+ * over, so an array replaced by another then keeps its baseline.
+ */
+static struct cake_host_stats *hs_seen[2];
+static uint32_t hs_tins;
+static uint64_t hs_base[2][CAKE_MAX_TINS][4], tin_pre[CAKE_MAX_TINS][4];
+static unsigned long host_checks;
+static unsigned long l2_nonip_checks;
+
+/*
+ * A layer-2 frame whose ethertype is not IP or IPv6 goes to host hash 0 in
+ * the classifier (cake_ip_off() < 0), so the per-host counters must not
+ * read addresses from it either: cake_host_addrs() reports version 0.
+ * The ethertype is read here from the bytes, not through cake_ip_off().
+ */
+static void
+l2_addr_check(struct mbuf *m)
+{
+	const uint8_t *p = mtod(m, const uint8_t *);
+	int off = dn_tag_get(m)->iphdr_off;
+	struct cake_addrs a;
+	uint16_t type;
+
+	if (off == 0)
+		return;
+	if (off >= 2 && m->m_len >= off) {
+		type = p[off - 2] << 8 | p[off - 1];
+		if (type == 0x0800 || type == 0x86dd)
+			return;
+	}
+	l2_nonip_checks++;
+	memset(&a, 0xa5, sizeof(a));
+	cake_host_addrs(m, &a);
+	if (a.ver != 0)
+		fuzz_fail("non-IP layer-2 frame got host addresses");
+}
+
+static void
+tin_counts(uint64_t c[CAKE_MAX_TINS][4])
+{
+	int t;
+
+	for (t = 0; t < CAKE_MAX_TINS; t++) {
+		c[t][0] = si->tins[t].tx_pkts;
+		c[t][1] = si->tins[t].tx_bytes;
+		c[t][2] = si->tins[t].drops;
+		c[t][3] = si->tins[t].ecn_marks;
+	}
+}
+
+/* after an enqueue or a serve: a direction's array new since the last? */
+static void
+host_rebase(void)
+{
+	int d;
+
+	for (d = 0; d < 2; d++)
+		if (si->hstats[d] != hs_seen[d]) {
+			/* kept with new tables of the same tins: carried over */
+			if (!(hs_seen[d] != NULL && si->hstats[d] != NULL &&
+			    si->tin_cnt == hs_tins))
+				memcpy(hs_base[d], tin_pre, sizeof(tin_pre));
+			hs_seen[d] = si->hstats[d];
+		}
+	hs_tins = si->tin_cnt;
+}
+
+static void
+host_check(const char *where)
+{
+	struct cake_host_stats *hs;
+	uint64_t sum[4], now[CAKE_MAX_TINS][4];
+	uint32_t d, t, j;
+	int k, any = 0;
+
+	tin_counts(now);
+	for (d = 0; d < 2; d++) {
+		if (si->hstats[d] == NULL)
+			continue;
+		any = 1;
+		for (t = 0; t < si->tin_cnt; t++) {
+			memset(sum, 0, sizeof(sum));
+			for (j = 0; j <= si->flows_cnt; j++) {
+				/* the tin's slots, then its retired entry */
+				hs = j < si->flows_cnt ?
+				    &si->hstats[d][t * si->flows_cnt + j] :
+				    &si->hstats[d][si->tin_cnt * si->flows_cnt + t];
+				sum[0] += hs->tx_pkts;
+				sum[1] += hs->tx_bytes;
+				sum[2] += hs->drops;
+				sum[3] += hs->ecn_marks;
+			}
+			for (k = 0; k < 4; k++)
+				if (sum[k] != now[t][k] - hs_base[d][t][k]) {
+					fprintf(stderr, "fuzz: %s: dir %u tin %u "
+					    "counter %d: hosts %llu, tin %llu\n",
+					    where, d, t, k,
+					    (unsigned long long)sum[k],
+					    (unsigned long long)(now[t][k] -
+					    hs_base[d][t][k]));
+					abort();
+				}
+		}
+	}
+	/* only checks that compared something: CI fails a run without any */
+	if (any)
+		host_checks++;
+}
+#endif
 
 /* dummynet's serve_sched() on each tick, as sched-diff's ours_serve() */
 static void
@@ -153,6 +277,7 @@ serve(void)
 static void
 round_run(int npkts)
 {
+	struct mbuf *m;
 	int i;
 
 	configure();
@@ -165,11 +290,35 @@ round_run(int npkts)
 		fuzz_fail("cake_new_tables");
 	sched_time = fuzz_now_ns * hz / 1000000000;
 
+#ifndef CAKE_UPSTREAM
+	hs_seen[0] = hs_seen[1] = NULL;
+	hs_tins = si->tin_cnt;
+	tin_counts(tin_pre);
+	host_rebase();		/* new_tables() may have allocated them */
+#endif
 	for (i = 0; i < npkts; i++) {
-		cake_enqueue(&si->_si, NULL, packet());
+#ifndef CAKE_UPSTREAM
+		tin_counts(tin_pre);
+#endif
+		m = packet();
+#ifndef CAKE_UPSTREAM
+		l2_addr_check(m);
+#endif
+		cake_enqueue(&si->_si, NULL, m);
+#ifndef CAKE_UPSTREAM
+		host_rebase();
+		if (i % 256 == 0)
+			host_check("enqueue");
+#endif
 		if (rnd(4) == 0) {
 			fuzz_now_ns += rnd(4) ? rnd(200000) : rnd(20000000);
+#ifndef CAKE_UPSTREAM
+			tin_counts(tin_pre);
+#endif
 			serve();
+#ifndef CAKE_UPSTREAM
+			host_rebase();
+#endif
 		}
 		if (rnd(5000) == 0) {	/* reconfigure, maybe without memory */
 			if (rnd(2))
@@ -181,10 +330,20 @@ round_run(int npkts)
 	/* drain some, then drop the rest with the tables */
 	for (i = 0; i < 50; i++) {
 		fuzz_now_ns += 1000000;
+#ifndef CAKE_UPSTREAM
+		tin_counts(tin_pre);
+#endif
 		serve();
+#ifndef CAKE_UPSTREAM
+		host_rebase();
+#endif
 	}
 	for (i = 0; i < (int)si->tin_cnt; i++)
 		ack_drops += si->tins[i].ack_drops;
+#ifndef CAKE_UPSTREAM
+	host_check("round end");
+	cake_host_stats_free(si);
+#endif
 	cake_free_tables(si, si->flows, si->hosts, si->overflow_heap,
 	    si->tin_cnt * si->flows_cnt);
 	(free)(si);
@@ -422,6 +581,11 @@ main(int argc, char **argv)
 	    "%lu ACKs filtered, check_errors %u\n", done, rounds,
 	    (unsigned long long)seed, sent, mutated, ack_drops,
 	    cake_check_errors);
+#ifndef CAKE_UPSTREAM
+	printf("  per-host counter sums checked %lu times\n", host_checks);
+	printf("  non-IP layer-2 frames checked for no host address %lu times\n",
+	    l2_nonip_checks);
+#endif
 	printf("  kinds tcp %lu udp %lu icmp %lu fragment %lu random %lu\n",
 	    kinds[0] + kinds[1] + kinds[2] + kinds[3] + kinds[4] + kinds[5] +
 	    kinds[6] + kinds[7] + kinds[8] + kinds[9], kinds[10] + kinds[11],
