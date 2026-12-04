@@ -1636,9 +1636,9 @@ cake_host_addrs(struct mbuf *m, struct cake_addrs *a)
 	struct ip6_hdr *ip6;
 	int off;
 
-	off = dn_tag_get(m)->iphdr_off;
 	a->ver = 0;
-	if (m->m_len < off + (int)sizeof(struct ip))
+	off = cake_ip_off(m);	/* layer 2: only IP and IPv6 frames have addresses */
+	if (off < 0 || m->m_len < off + (int)sizeof(struct ip))
 		return;
 	ip = (struct ip *)mtodo(m, off);
 	/* the packets cake_hash_flow() puts on host hash 0 have no address */
