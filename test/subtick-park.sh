@@ -32,12 +32,16 @@
 # Each must leave CAKE's check_errors at 0 (CAKE_DEBUG) and dmesg free of
 # panics and cake_check lines.
 #
-#   KO=/root/park/debug/dummynet_st.ko [TESTS='idle restart'] test/subtick-park.sh
+# SCHED=fq_codel runs them on FQ-CoDel instead of CAKE (lul-sched.sh).
+#
+#   KO=/root/park/debug/dummynet_st.ko [TESTS='idle restart'] [SCHED=fq_codel] \
+#       test/subtick-park.sh
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
 . "${HERE}/bench.sh"
 KO=${KO:?KO: a dummynet_st.ko with tick_park, on the router}
 TESTS=${TESTS:-idle sparse restart tickdiff clock debt ab}
+SCHED=${SCHED:-cake}
 DN=net.inet.ip.dummynet
 fails=0
 
@@ -47,7 +51,7 @@ result() { # name ok detail
 }
 setup() {
 	opn "cd /root/work && DOWN=50Mbit/s UP=10Mbit/s ./lul-setup.sh &&
-	    /root/work/lul-sched.sh cake >/dev/null" 60 | grep lul-setup
+	    /root/work/lul-sched.sh ${SCHED} >/dev/null" 60 | grep lul-setup
 }
 bad() { opn 'dmesg | grep -ci -e panic -e cake_check -e witness -e lock.order'; }
 errs() { opn "sysctl -n $DN.cake.check_errors 2>/dev/null || echo 0"; }
@@ -78,7 +82,9 @@ setup
 opn "sysctl -n $DN.tick_park >/dev/null" || { echo "no $DN.tick_park: not a tick-park build"; exit 1; }
 HZ=$(opn 'sysctl -n kern.hz')
 base=$(bad)
-echo "kern.hz $HZ"
+types=$(opn "ipfw sched show" | awk '$1 == "sched" && $2 < 65536 { print tolower($4) }' | sort -u | tr '\n' ' ')
+echo "kern.hz $HZ, schedulers: $types"
+[ "$types" = "$SCHED " ] || { echo "the pipes do not run $SCHED"; exit 1; }
 
 if want idle; then
 	echo "== idle"
@@ -162,7 +168,7 @@ if want debt; then
 	# shellcheck disable=SC2086
 	scp -q $_BENCH_CLI_SSH "${HERE}/udppace.py" "${CLI}:/tmp/udppace.py"
 	opn "cd /root/work && DOWN=1Mbit/s UP=1Mbit/s ./lul-setup.sh &&
-	    /root/work/lul-sched.sh cake >/dev/null" 60 | grep lul-setup
+	    /root/work/lul-sched.sh ${SCHED} >/dev/null" 60 | grep lul-setup
 	opn "sysctl -q $DN.release_us=250" >/dev/null
 	d=""; ok=1
 	# a 1400-byte datagram takes 11.4 ms at 1 Mbit/s with headers
