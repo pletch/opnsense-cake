@@ -114,6 +114,8 @@ scripts: {
 }
 EOM
 (cd "${STAGE}" && find . -type f | sed 's,^\./,/,' | sort) > "${WRK}/plist"
+# and the package's own directories, so a delete removes them once empty
+(cd "${STAGE}" && find ./usr/local/libexec/dummynet-st -type d | sed 's,^\./,@dir /,' | sort -r) >> "${WRK}/plist"
 
 # reproducible, as kmod/build.sh
 EPOCH=

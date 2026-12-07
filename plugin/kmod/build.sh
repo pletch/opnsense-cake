@@ -134,6 +134,8 @@ scripts: {
 }
 EOM
 (cd "${STAGE}" && find . -type f | sed 's,^\./,/,' | sort) > "${WRK}/plist"
+# and the package's own directories, so a delete removes them once empty
+(cd "${STAGE}" && find ./usr/local/libexec/cake -type d | sed 's,^\./,@dir /,' | sort -r) >> "${WRK}/plist"
 
 # reproducible: every file at SOURCE_DATE_EPOCH, if set (plugin/build.sh
 # sets it), as pkg records the files' own times
