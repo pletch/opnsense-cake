@@ -19,6 +19,9 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'
                                 'src', 'opnsense', 'scripts', 'cake'))
 import lib  # noqa: E402
 
+# the tests below that do not set up module sets see none: the single-module layout
+lib.KMOD_SETS = lib.ST_SETS = os.path.join(tempfile.gettempdir(), 'cake-test-no-sets', 'none')
+
 
 def config(shaper_pipes, cake_pipes, queues=(), rules=()):
     """ a config.xml with traffic shaper pipes (uuid, number, mask), queues (uuid, pipe uuid), rules
@@ -918,6 +921,128 @@ class WrapperLock(unittest.TestCase):
         self.assertLess(time.monotonic() - start, 5)
         self.assertTrue(self.held(second))
         second.close()
+
+
+class KernelSets(unittest.TestCase):
+    """ cake-kmod 1.5.19 and dummynet-st 1.0.19 on: a module set per kernel, the one
+    listing the dummynet.ko in use picked, with kldstat and kldload faked """
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        names = ('KMOD_SETS', 'ST_SETS', 'DUMMYNET', 'DNCTL', 'KMOD_KERNEL', 'ST_KERNEL', 'ST_LOADED',
+                 'ST_TRYING', 'KMOD_LOADED')
+        self.saved = {n: getattr(lib, n) for n in names}
+        self.saved_run = lib.subprocess.run
+        d = self.dir.name
+        for n in names:
+            setattr(lib, n, os.path.join(d, n.lower()))
+        self.write(lib.DUMMYNET, b'dummynet B')
+        self.write(lib.DNCTL, b'dnctl')
+        os.chmod(lib.DNCTL, 0o755)
+        release = os.uname().release.split('-')[0] + '\n'
+        self.write(lib.KMOD_KERNEL, release.encode())
+        self.write(lib.ST_KERNEL, release.encode())
+        self.loads = []
+        lib.subprocess.run = self.run_cmd
+
+    def tearDown(self):
+        for n, v in self.saved.items():
+            setattr(lib, n, v)
+        lib.subprocess.run = self.saved_run
+        self.dir.cleanup()
+
+    @staticmethod
+    def write(path, data):
+        with open(path, 'wb') as f:
+            f.write(data)
+
+    def run_cmd(self, args, **kwargs):
+        # nothing loaded; every kldload works
+        if args[0] == '/sbin/kldload':
+            self.loads.append(args[-1])
+            return lib.subprocess.CompletedProcess(args, 0, '', '')
+        return lib.subprocess.CompletedProcess(args, 1, '', '')
+
+    def digest(self, data):
+        return lib.hashlib.sha256(data).hexdigest()
+
+    def make_set(self, base, name, module, stock, kernel):
+        """ a set built for the dummynet.ko files with these contents """
+        path = os.path.join(base, name)
+        os.makedirs(path)
+        self.write(os.path.join(path, module), ('%s for %s' % (module, name)).encode())
+        self.write(os.path.join(path, 'dummynet.sha256'),
+                   ''.join(self.digest(s) + '\n' for s in stock).encode())
+        self.write(os.path.join(path, 'kernel.version'),
+                   ('FreeBSD 15.1-RELEASE-p%s stable/26.7-n1-abc SMP\n' % kernel).encode())
+        return os.path.join(path, module)
+
+    def two_kmod_sets(self):
+        a = self.make_set(lib.KMOD_SETS, '26.7.8', 'dn_cake.ko', [b'dummynet A'], 6)
+        b = self.make_set(lib.KMOD_SETS, '26.7.11', 'dn_cake.ko', [b'dummynet B'], 8)
+        return a, b
+
+    def test_kmod_file_matching_set(self):
+        a, b = self.two_kmod_sets()
+        self.assertEqual(lib.kmod_file(), b)
+        self.write(lib.DUMMYNET, b'dummynet A')
+        self.assertEqual(lib.kmod_file(), a)
+
+    def test_kmod_file_no_set(self):
+        self.two_kmod_sets()
+        self.write(lib.DUMMYNET, b'dummynet C')
+        self.assertIsNone(lib.kmod_file())
+        self.assertIsNone(lib.kmod_digest())
+
+    def test_check_with_sets(self):
+        self.two_kmod_sets()
+        self.assertEqual(lib.dummynet_check(), ('match', ''))
+        self.write(lib.DUMMYNET, b'dummynet C')
+        state, reason = lib.dummynet_check()
+        self.assertEqual(state, 'mismatch')
+        self.assertIn('is not one of the kernels cake-kmod is built for', reason)
+        self.assertIn('15.1-RELEASE-p8 stable/26.7-n1-abc; 15.1-RELEASE-p6 stable/26.7-n1-abc', reason)
+
+    def test_installed(self):
+        os.makedirs(lib.KMOD_SETS)
+        self.assertFalse(lib.kmod_installed())
+        self.two_kmod_sets()
+        self.assertTrue(lib.kmod_installed())
+
+    def test_status_loads_the_matching_set(self):
+        a, b = self.two_kmod_sets()
+        result = lib.kmod_status(load=True)
+        self.assertTrue(result['usable'], result['reason'])
+        self.assertEqual(self.loads, [b])
+
+    def test_status_no_matching_set(self):
+        self.two_kmod_sets()
+        self.write(lib.DUMMYNET, b'dummynet C')
+        result = lib.kmod_status(load=True)
+        self.assertFalse(result['usable'])
+        self.assertIn('is not one of the kernels', result['reason'])
+        self.assertEqual(self.loads, [])
+
+    def test_st_file_extra_dummynet(self):
+        # build.conf's ST_ALSO_DUMMYNET: a set also listing another dummynet.ko
+        a = self.make_set(lib.ST_SETS, '26.7.8', 'dummynet_st.ko', [b'dummynet A', b'test kernel'], 6)
+        b = self.make_set(lib.ST_SETS, '26.7.11', 'dummynet_st.ko', [b'dummynet B'], 8)
+        self.assertEqual(lib.st_file(), b)
+        self.write(lib.DUMMYNET, b'test kernel')
+        self.assertEqual(lib.st_file(), a)
+        self.write(lib.DUMMYNET, b'dummynet C')
+        self.assertIsNone(lib.st_file())
+        status = lib.st_status()
+        self.assertFalse(status['usable'])
+        self.assertIn('is not one of the kernels dummynet-st is built for', status['reason'])
+
+    def test_load_fork_from_its_set(self):
+        self.make_set(lib.ST_SETS, '26.7.8', 'dummynet_st.ko', [b'dummynet A'], 6)
+        b = self.make_set(lib.ST_SETS, '26.7.11', 'dummynet_st.ko', [b'dummynet B'], 8)
+        self.assertTrue(lib.st_status()['usable'])
+        self.assertTrue(lib.load_dummynet(True))
+        self.assertEqual(self.loads, [b])
+        with open(lib.ST_LOADED) as f:
+            self.assertEqual(f.read().strip(), lib.file_digest(b))
 
 
 if __name__ == '__main__':

@@ -34,6 +34,10 @@ import subprocess
 import xml.etree.ElementTree as ET
 
 CONFIG = '/conf/config.xml'
+# cake-kmod 1.5.19 on: a set per kernel it is built for, <name>/dn_cake.ko with that
+# kernel's dummynet.sha256 and kernel.version; the set listing the dummynet.ko in use
+# is the one loaded. Before 1.5.19, one dn_cake.ko (KMOD) and the files below
+KMOD_SETS = '/boot/modules/cake-kmod'
 KMOD = '/boot/modules/dn_cake.ko'
 KMOD_KERNEL = '/usr/local/libexec/cake/kernel'
 KMOD_DUMMYNET = '/usr/local/libexec/cake/dummynet.sha256'
@@ -49,6 +53,8 @@ ACTIVE = '/var/run/cake.pid'
 # dummynet-st: dummynet with CAKE built in and packets released between
 # ticks (SUBTICK.md), loaded instead of dummynet.ko and dn_cake.ko
 ST_KMOD = '/boot/modules/dummynet_st.ko'
+# dummynet-st 1.0.19 on: a set per kernel, as cake-kmod's (KMOD_SETS)
+ST_SETS = '/boot/modules/dummynet-st'
 IPFW_RULES = '/usr/local/etc/ipfw.rules'
 ST_KERNEL = '/usr/local/libexec/dummynet-st/kernel'
 ST_DUMMYNET = '/usr/local/libexec/dummynet-st/dummynet.sha256'
@@ -267,13 +273,50 @@ def built_version(path):
         return None
 
 
-def kernel_reason(package, version_file, fallback):
+def kernel_reason(package, built, fallback):
     """ why a package does not match this kernel, when the FreeBSD release does: it is
-    built for another kernel's dummynet.ko, until a release built for this kernel """
-    built = built_version(version_file)
-    return 'this kernel (%s) is not the one %s is built for (%s): its dummynet.ko differs, so %s ' \
-           'until %s is updated for it' % (running_version(), package, built or 'an earlier kernel',
+    built for other kernels' dummynet.ko, until a release built for this kernel
+    :param built: the kernels it is built for, as kernel_sets() or a kernel.version file
+    """
+    if isinstance(built, list):
+        names = [version for _, _, version in built if version]
+        built = '; '.join(names) if names else None
+        what = 'one of the kernels' if len(names) > 1 else 'the one'
+    else:
+        built, what = built_version(built), 'the one'
+    return 'this kernel (%s) is not %s %s is built for (%s): its dummynet.ko differs, so %s ' \
+           'until %s is updated for it' % (running_version(), what, package, built or 'an earlier kernel',
                                            fallback, package)
+
+
+def kernel_sets(base):
+    """ a package's module sets, one per kernel it is built for (cake-kmod 1.5.19,
+    dummynet-st 1.0.19 on), in name order
+    :return: list of (directory, SHA256s of the dummynet.ko it matches, kernel as
+             short_version()), or None without the directory (the single module before)
+    """
+    try:
+        names = sorted(os.listdir(base))
+    except OSError:
+        return None
+    sets = []
+    for name in names:
+        path = os.path.join(base, name)
+        try:
+            with open(os.path.join(path, 'dummynet.sha256')) as f_in:
+                known = [line.strip() for line in f_in if line.strip()]
+        except OSError:
+            continue
+        sets.append((path, known, built_version(os.path.join(path, 'kernel.version'))))
+    return sets
+
+
+def set_module(sets, digest, module):
+    """ the module of the set that lists a dummynet.ko, None if none does """
+    for path, known, _ in sets:
+        if digest is not None and digest in known:
+            return os.path.join(path, module)
+    return None
 
 
 def dummynet_file():
@@ -330,10 +373,16 @@ def dummynet_check():
     :return: (state, reason): state is 'match', 'unchecked' for a cake-kmod
              that records no dummynet.ko (before 1.3), or 'mismatch'
     """
-    if not os.path.isfile(KMOD_DUMMYNET):
+    sets = kernel_sets(KMOD_SETS)
+    if sets is not None:
+        known = [digest for _, digests, _ in sets for digest in digests]
+        built = sets
+    elif not os.path.isfile(KMOD_DUMMYNET):
         return 'unchecked', ''
-    with open(KMOD_DUMMYNET) as f_in:
-        known = [line.strip() for line in f_in if line.strip()]
+    else:
+        with open(KMOD_DUMMYNET) as f_in:
+            known = [line.strip() for line in f_in if line.strip()]
+        built = KMOD_KERNEL_VERSION
     path = dummynet_file()
     if path is None:
         return 'mismatch', 'dummynet is built into this kernel, cake-kmod is built against dummynet.ko'
@@ -343,17 +392,39 @@ def dummynet_check():
     except OSError:
         return 'mismatch', 'cannot read %s' % path
     if digest not in known:
-        return 'mismatch', kernel_reason('cake-kmod', KMOD_KERNEL_VERSION, 'each pipe keeps its own scheduler')
+        return 'mismatch', kernel_reason('cake-kmod', built, 'each pipe keeps its own scheduler')
     return 'match', ''
 
 
+def dummynet_digest():
+    """ SHA256 of the dummynet.ko in use (dummynet_file()), None if there is none to read """
+    path = dummynet_file()
+    return file_digest(path) if path is not None else None
+
+
+def kmod_file():
+    """ the dn_cake.ko for the dummynet.ko in use: its set's, or the one dn_cake.ko of a
+    cake-kmod before 1.5.19
+    :return: path, None if no set matches
+    """
+    sets = kernel_sets(KMOD_SETS)
+    if sets is None:
+        return KMOD
+    return set_module(sets, dummynet_digest(), 'dn_cake.ko')
+
+
+def kmod_installed():
+    """ whether cake-kmod's module is installed: any set's, or the one before 1.5.19 """
+    sets = kernel_sets(KMOD_SETS)
+    if sets is None:
+        return os.path.isfile(KMOD)
+    return any(os.path.isfile(os.path.join(path, 'dn_cake.ko')) for path, _, _ in sets)
+
+
 def kmod_digest():
-    """ SHA256 of the installed dn_cake.ko, None if it cannot be read """
-    try:
-        with open(KMOD, 'rb') as f_in:
-            return hashlib.sha256(f_in.read()).hexdigest()
-    except OSError:
-        return None
+    """ SHA256 of the installed dn_cake.ko for this kernel, None if it cannot be read """
+    path = kmod_file()
+    return file_digest(path) if path is not None else None
 
 
 def kmod_instance():
@@ -412,7 +483,7 @@ def kmod_status(load=False):
     :return: dict
     """
     result = {
-        'installed': os.path.isfile(KMOD) and os.access(DNCTL, os.X_OK),
+        'installed': kmod_installed() and os.access(DNCTL, os.X_OK),
         'kernel_built': None,
         'kernel_running': os.uname().release,
         'loaded': subprocess.run(['/sbin/kldstat', '-q', '-m', 'dn_cake']).returncode == 0,
@@ -443,17 +514,18 @@ def kmod_status(load=False):
         # dummynet internals are only known to match within one FreeBSD release
         result['reason'] = 'cake-kmod is built for FreeBSD %s, this is %s: each pipe keeps its own ' \
                            'scheduler until a cake-kmod for this release is installed' % (
-                               built_version(KMOD_KERNEL_VERSION) or result['kernel_built'],
-                               result['kernel_running'])
+                               result['kernel_built'], result['kernel_running'])
     else:
         # the release alone misses a dummynet changed by an update within it
         result['dummynet'], result['reason'] = dummynet_check()
         if result['reason'] == '' and not result['loaded'] and load:
-            if subprocess.run(['/sbin/kldload', '-n', KMOD], capture_output=True).returncode == 0:
+            path = kmod_file()
+            if path is not None and subprocess.run(['/sbin/kldload', '-n', path],
+                                                   capture_output=True).returncode == 0:
                 result['loaded'] = True
                 kmod_record()
             else:
-                result['reason'] = 'loading %s failed' % KMOD
+                result['reason'] = 'loading %s failed' % (path or 'dn_cake.ko')
 
     result['usable'] = result['reason'] == '' and (result['loaded'] or not load)
     result['current'] = kmod_current() if result['loaded'] else None
@@ -508,7 +580,10 @@ def st_status():
     :return: dict
     """
     builtin = file_contains(DUMMYNET, b'dn_cake')
-    result = {'installed': os.path.isfile(ST_KMOD), 'loaded': st_loaded(), 'reason': '', 'builtin': builtin}
+    sets = kernel_sets(ST_SETS)
+    installed = os.path.isfile(ST_KMOD) if sets is None else \
+        any(os.path.isfile(os.path.join(path, 'dummynet_st.ko')) for path, _, _ in sets)
+    result = {'installed': installed, 'loaded': st_loaded(), 'reason': '', 'builtin': builtin}
     running = os.uname().release.split('-')[0]
     if not result['installed']:
         result['reason'] = 'dummynet-st is not installed'
@@ -516,16 +591,19 @@ def st_status():
         try:
             with open(ST_KERNEL) as f_in:
                 built = f_in.read().strip()
-            with open(ST_DUMMYNET) as f_in:
-                known = [line.strip() for line in f_in if line.strip()]
+            if sets is not None:
+                known = [digest for _, digests, _ in sets for digest in digests]
+            else:
+                with open(ST_DUMMYNET) as f_in:
+                    known = [line.strip() for line in f_in if line.strip()]
         except OSError:
             built, known = None, []
         if built != running:
             result['reason'] = 'dummynet-st is built for FreeBSD %s, this is %s: the stock dummynet is ' \
                                'used until a dummynet-st for this release is installed' % (
-                                   built_version(ST_KERNEL_VERSION) or built, os.uname().release)
+                                   built, os.uname().release)
         elif file_digest(DUMMYNET) not in known:
-            result['reason'] = kernel_reason('dummynet-st', ST_KERNEL_VERSION,
+            result['reason'] = kernel_reason('dummynet-st', sets if sets is not None else ST_KERNEL_VERSION,
                                              'its built-in CAKE is used' if builtin else 'the stock dummynet is used')
     # kept out after a crash, until the retry action
     result['held'] = False
@@ -546,10 +624,22 @@ def st_status():
     if result['loaded']:
         try:
             with open(ST_LOADED) as f_in:
-                result['current'] = f_in.read().strip() == file_digest(ST_KMOD)
+                path = st_file()
+                result['current'] = path is not None and f_in.read().strip() == file_digest(path)
         except OSError:
             result['current'] = False
     return result
+
+
+def st_file():
+    """ the dummynet_st.ko replacing the stock dummynet.ko on disk: its set's, or the one
+    dummynet_st.ko of a dummynet-st before 1.0.19
+    :return: path, None if no set matches
+    """
+    sets = kernel_sets(ST_SETS)
+    if sets is None:
+        return ST_KMOD
+    return set_module(sets, file_digest(DUMMYNET), 'dummynet_st.ko')
 
 
 def load_dummynet(fork):
@@ -569,10 +659,11 @@ def load_dummynet(fork):
         subprocess.run(['/sbin/kldunload', '-n', name], capture_output=True)
     if fork:
         st_trying(True)
-    if fork and subprocess.run(['/sbin/kldload', ST_KMOD], capture_output=True).returncode == 0:
+    path = st_file() if fork else None
+    if path is not None and subprocess.run(['/sbin/kldload', path], capture_output=True).returncode == 0:
         try:
             with open(ST_LOADED + '.new', 'w') as f_out:
-                f_out.write('%s\n' % file_digest(ST_KMOD))
+                f_out.write('%s\n' % file_digest(path))
             os.replace(ST_LOADED + '.new', ST_LOADED)
         except OSError:
             pass

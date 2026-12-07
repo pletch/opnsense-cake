@@ -26,20 +26,20 @@
 
 # Build the cake-kmod package on an OPNsense machine of the target series.
 # SRCDIR must hold the opnsense/src tree of that series with sys, sbin/ipfw
-# and share/mk; its dummynet must be the stock one.
+# and share/mk; its dummynet must be the stock one. It builds dnctl, and
+# dn_cake.ko for the running kernel; with SETS_FILE (ci-build.sh), a
+# dn_cake.ko for each kernel listed there instead, one line each: a name,
+# its source tree, its dummynet.ko, and a file with its version string.
 #
 #	build.sh [output directory]
 
 set -e
 
-VERSION=1.5.18
+VERSION=1.5.19
 # where the sources of the package are published
 WWW=${WWW:-https://github.com/pletch/opnsense-cake}
 SRCDIR=${SRCDIR:-/usr/src}
 TOP=$(cd "$(dirname "$0")/../.." && pwd)
-# the kernel the packages are for: the pinned kernel set's, from ci-build.sh,
-# else the running one's (kern.version's first line)
-KERNEL_VERSION=${KERNEL_VERSION:-$(sysctl -n kern.version | head -1)}
 OUT=$(mkdir -p "${1:-.}" && cd "${1:-.}" && pwd)
 WRK=$(mktemp -d -t cake-kmod)
 STAGE=${WRK}/stage
@@ -56,10 +56,45 @@ if grep -q DN_WIRE_LEN "${SRCDIR}/sys/netpfil/ipfw/dn_sched.h"; then
 	exit 1
 fi
 
-echo ">>> Building dn_cake.ko"
-cp -R "${TOP}/sys" "${WRK}/kmod"
-make -C "${WRK}/kmod/modules/dn_sched_cake" SYSDIR="${SRCDIR}/sys" \
-    > "${WRK}/kmod.log" 2>&1 || { tail -20 "${WRK}/kmod.log"; exit 1; }
+# the kernels: by default the running one, with SRCDIR's sources
+if [ -z "${SETS_FILE:-}" ]; then
+	SETS_FILE=${WRK}/sets
+	sysctl -n kern.version | head -1 > "${WRK}/version"
+	echo "local ${SRCDIR} ${DUMMYNET:-/boot/kernel/dummynet.ko} ${WRK}/version" > "${SETS_FILE}"
+fi
+
+# per kernel, in /boot/modules/cake-kmod/<name>/: dn_cake.ko, the version
+# string of the kernel it is built for (for the CAKE page to name), and the
+# SHA256 of the dummynet.ko it is built against. The module depends on
+# dummynet's internal structures, which only show in that file (OPNsense
+# builds its kernels reproducibly, so it changes only when dummynet or a
+# header it uses does); os-cake loads the one listing the dummynet.ko in use
+mkdir -p "${STAGE}/boot/modules/cake-kmod" "${STAGE}/usr/local/libexec/cake" \
+    "${STAGE}/usr/local/share/licenses/cake-kmod"
+while read -r NAME SRC DN VERSION_FILE <&3; do
+	echo ">>> Building dn_cake.ko for ${NAME}: $(cat "${VERSION_FILE}")"
+	if grep -q DN_WIRE_LEN "${SRC}/sys/netpfil/ipfw/dn_sched.h"; then
+		echo ">>> ${SRC} has a patched dummynet, cake-kmod is for the stock one" >&2
+		exit 1
+	fi
+	SET=${STAGE}/boot/modules/cake-kmod/${NAME}
+	mkdir -p "${SET}"
+	rm -rf "${WRK}/kmod"
+	cp -R "${TOP}/sys" "${WRK}/kmod"
+	make -C "${WRK}/kmod/modules/dn_sched_cake" SYSDIR="${SRC}/sys" \
+	    > "${WRK}/kmod.log" 2>&1 || { tail -20 "${WRK}/kmod.log"; exit 1; }
+	install -m 555 "${WRK}/kmod/modules/dn_sched_cake/dn_cake.ko" "${SET}/dn_cake.ko"
+	head -1 "${VERSION_FILE}" > "${SET}/kernel.version"
+	sha256 -q "${DN}" > "${SET}/dummynet.sha256"
+	# the FreeBSD release, the same for all, checked before any is loaded
+	RELEASE=$(awk '{ print $2 }' "${VERSION_FILE}" | cut -d- -f1)
+	if [ -f "${STAGE}/usr/local/libexec/cake/kernel" ] &&
+	    [ "$(cat "${STAGE}/usr/local/libexec/cake/kernel")" != "${RELEASE}" ]; then
+		echo ">>> ${NAME} is FreeBSD ${RELEASE}, the others $(cat "${STAGE}/usr/local/libexec/cake/kernel")" >&2
+		exit 1
+	fi
+	echo "${RELEASE}" > "${STAGE}/usr/local/libexec/cake/kernel"
+done 3< "${SETS_FILE}"
 
 echo ">>> Building dnctl"
 mkdir -p "${WRK}/src/sbin"
@@ -71,24 +106,8 @@ IPFW_MAKE="make -C ${WRK}/src/sbin/ipfw -m ${SRCDIR}/share/mk SRCTOP=${SRCDIR} M
 ${IPFW_MAKE} > "${WRK}/ipfw.log" 2>&1 || { tail -20 "${WRK}/ipfw.log"; exit 1; }
 
 echo ">>> Staging files"
-mkdir -p "${STAGE}/boot/modules" "${STAGE}/usr/local/libexec/cake" \
-    "${STAGE}/usr/local/share/licenses/cake-kmod"
-install -m 555 "${WRK}/kmod/modules/dn_sched_cake/dn_cake.ko" \
-    "${STAGE}/boot/modules/dn_cake.ko"
 strip -o "${STAGE}/usr/local/libexec/cake/dnctl" "$(${IPFW_MAKE} -V .OBJDIR)/ipfw"
 chmod 555 "${STAGE}/usr/local/libexec/cake/dnctl"
-# the FreeBSD release the module is built for, checked before it is loaded
-echo "${KERNEL_VERSION}" | awk '{ print $2 }' | cut -d- -f1 \
-    > "${STAGE}/usr/local/libexec/cake/kernel"
-# and that kernel in full (its version string), for the CAKE page to name
-echo "${KERNEL_VERSION}" > "${STAGE}/usr/local/libexec/cake/kernel.version"
-# and the dummynet.ko it is built against: the module depends on dummynet's
-# internal structures, which only show in that file (OPNsense builds its
-# kernels reproducibly, so it changes only when dummynet or a header it uses
-# does). One SHA256 per line; more can be added for dummynet.ko builds known
-# to match.
-sha256 -q "${DUMMYNET:-/boot/kernel/dummynet.ko}" \
-    > "${STAGE}/usr/local/libexec/cake/dummynet.sha256"
 sed -n '/^\/\*-/,/^ \*\//p' "${TOP}/sys/netpfil/ipfw/dn_sched_cake.c" \
     > "${STAGE}/usr/local/share/licenses/cake-kmod/LICENSE"
 
@@ -123,4 +142,4 @@ if [ -n "${SOURCE_DATE_EPOCH:-}" ]; then
 	EPOCH="-t ${SOURCE_DATE_EPOCH}"
 fi
 pkg create ${EPOCH} -M "${WRK}/+MANIFEST" -r "${STAGE}" -p "${WRK}/plist" -o "${OUT}"
-echo ">>> Created ${OUT}/cake-kmod-${VERSION}.pkg for FreeBSD $(cat "${STAGE}/usr/local/libexec/cake/kernel")"
+echo ">>> Created ${OUT}/cake-kmod-${VERSION}.pkg for FreeBSD $(cat "${STAGE}/usr/local/libexec/cake/kernel"), kernels: $(ls "${STAGE}/boot/modules/cake-kmod" | tr '\n' ' ')"

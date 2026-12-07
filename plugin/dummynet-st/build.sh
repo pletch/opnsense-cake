@@ -26,45 +26,65 @@
 
 # Build the dummynet-st package on an OPNsense machine of the target
 # series: dummynet with CAKE built in and sub-tick release
-# (patches/dummynet-subtick, SUBTICK.md), as /boot/modules/dummynet_st.ko,
-# which os-cake loads instead of the stock dummynet.ko. SRCDIR must hold
-# the opnsense/src tree of that series with sys, sbin/ipfw and share/mk; its
-# dummynet must be the stock one.
+# (patches/dummynet-subtick, SUBTICK.md), as dummynet_st.ko, which os-cake
+# loads instead of the stock dummynet.ko. SRCDIR must hold the opnsense/src
+# tree of that series with sys, sbin/ipfw and share/mk; its dummynet must be
+# the stock one. It builds the module for the running kernel; with
+# SETS_FILE (ci-build.sh), one for each kernel listed there instead, as
+# kmod/build.sh.
 #
 #	build.sh [output directory]
 
 set -e
 
-VERSION=1.0.18
+VERSION=1.0.19
 # where the sources of the package are published
 WWW=${WWW:-https://github.com/pletch/opnsense-cake}
 SRCDIR=${SRCDIR:-/usr/src}
 TOP=$(cd "$(dirname "$0")/../.." && pwd)
-# the kernel the packages are for: the pinned kernel set's, from ci-build.sh,
-# else the running one's (kern.version's first line)
-KERNEL_VERSION=${KERNEL_VERSION:-$(sysctl -n kern.version | head -1)}
 OUT=$(mkdir -p "${1:-.}" && cd "${1:-.}" && pwd)
 WRK=$(mktemp -d -t dummynet-st)
 STAGE=${WRK}/stage
 trap 'rm -rf "${WRK}"' EXIT
 
-mkdir -p "${STAGE}/boot/modules" "${STAGE}/usr/local/libexec/dummynet-st" \
+if [ -z "${SETS_FILE:-}" ]; then
+	SETS_FILE=${WRK}/sets
+	sysctl -n kern.version | head -1 > "${WRK}/version"
+	echo "local ${SRCDIR} ${DUMMYNET:-/boot/kernel/dummynet.ko} ${WRK}/version" > "${SETS_FILE}"
+fi
+
+# per kernel, in /boot/modules/dummynet-st/<name>/, as cake-kmod: the
+# module, the version string of the kernel it is built for, and the SHA256
+# of the stock dummynet.ko it replaces, one per line: that kernel's, and any
+# others it is tested on (build.conf's ST_ALSO_DUMMYNET)
+mkdir -p "${STAGE}/boot/modules/dummynet-st" "${STAGE}/usr/local/libexec/dummynet-st" \
     "${STAGE}/usr/local/share/licenses/dummynet-st"
-SRCDIR="${SRCDIR}" sh "${TOP}/patches/dummynet-subtick/build.sh" "${WRK}"
-install -m 555 "${WRK}/dummynet_st.ko" "${STAGE}/boot/modules/dummynet_st.ko"
-# as cake-kmod (kmod/build.sh): the FreeBSD release and the stock
-# dummynet.ko the module replaces, checked before it is loaded. One SHA256
-# per line.
-echo "${KERNEL_VERSION}" | awk '{ print $2 }' | cut -d- -f1 \
-    > "${STAGE}/usr/local/libexec/dummynet-st/kernel"
-# and that kernel in full (its version string), for the CAKE page to name
-echo "${KERNEL_VERSION}" > "${STAGE}/usr/local/libexec/dummynet-st/kernel.version"
-sha256 -q "${DUMMYNET:-/boot/kernel/dummynet.ko}" \
-    > "${STAGE}/usr/local/libexec/dummynet-st/dummynet.sha256"
-# and any others it is tested on (build.conf)
-for D in ${ST_ALSO_DUMMYNET:-}; do
-	echo "${D}" >> "${STAGE}/usr/local/libexec/dummynet-st/dummynet.sha256"
-done
+while read -r NAME SRC DN VERSION_FILE <&3; do
+	echo ">>> Building dummynet_st.ko for ${NAME}: $(cat "${VERSION_FILE}")"
+	SET=${STAGE}/boot/modules/dummynet-st/${NAME}
+	mkdir -p "${SET}"
+	SRCDIR="${SRC}" sh "${TOP}/patches/dummynet-subtick/build.sh" "${WRK}" < /dev/null
+	install -m 555 "${WRK}/dummynet_st.ko" "${SET}/dummynet_st.ko"
+	rm "${WRK}/dummynet_st.ko"
+	head -1 "${VERSION_FILE}" > "${SET}/kernel.version"
+	DIGEST=$(sha256 -q "${DN}")
+	echo "${DIGEST}" > "${SET}/dummynet.sha256"
+	for D in ${ST_ALSO_DUMMYNET:-}; do
+		case "${D}" in
+		"${DIGEST}":*)
+			echo "${D#*:}" >> "${SET}/dummynet.sha256"
+			;;
+		esac
+	done
+	# the FreeBSD release, the same for all, checked before any is loaded
+	RELEASE=$(awk '{ print $2 }' "${VERSION_FILE}" | cut -d- -f1)
+	if [ -f "${STAGE}/usr/local/libexec/dummynet-st/kernel" ] &&
+	    [ "$(cat "${STAGE}/usr/local/libexec/dummynet-st/kernel")" != "${RELEASE}" ]; then
+		echo ">>> ${NAME} is FreeBSD ${RELEASE}, the others $(cat "${STAGE}/usr/local/libexec/dummynet-st/kernel")" >&2
+		exit 1
+	fi
+	echo "${RELEASE}" > "${STAGE}/usr/local/libexec/dummynet-st/kernel"
+done 3< "${SETS_FILE}"
 # dummynet's licence (its sources' first header) and CAKE's
 {
 	sed -n '/^\/\*-/,/^ \*\//p' "${SRCDIR}/sys/netpfil/ipfw/ip_dummynet.c"
@@ -103,4 +123,4 @@ if [ -n "${SOURCE_DATE_EPOCH:-}" ]; then
 	EPOCH="-t ${SOURCE_DATE_EPOCH}"
 fi
 pkg create ${EPOCH} -M "${WRK}/+MANIFEST" -r "${STAGE}" -p "${WRK}/plist" -o "${OUT}"
-echo ">>> Created ${OUT}/dummynet-st-${VERSION}.pkg for FreeBSD $(cat "${STAGE}/usr/local/libexec/dummynet-st/kernel")"
+echo ">>> Created ${OUT}/dummynet-st-${VERSION}.pkg for FreeBSD $(cat "${STAGE}/usr/local/libexec/dummynet-st/kernel"), kernels: $(ls "${STAGE}/boot/modules/dummynet-st" | tr '\n' ' ')"

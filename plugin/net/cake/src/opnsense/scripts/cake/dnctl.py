@@ -52,7 +52,7 @@ import tempfile
 import time
 from lib import cake_enabled, cake_pipes, dnctl_path, kmod_status, kmod_current, set_active, \
     keep_tag_blockers, keep_tag_wanted, load_dummynet, rules_on_cake_pipes, set_keep_tag, \
-    set_release, shaper_pipes, st_active, st_loaded, st_status, st_trying, subtick_settings, ST_KMOD
+    set_release, shaper_pipes, st_active, st_file, st_loaded, st_status, st_trying, subtick_settings
 
 # held for the whole run: boot, configd reloads and Apply may start the wrapper at once,
 # and two runs would interleave flushes, unloads and loads
@@ -169,7 +169,7 @@ if __name__ == '__main__':
                 st['reason'], "the kernel's dummynet" if st['builtin'] else 'the stock dummynet'))
         fork = st_needed and st_wanted and st['usable']
         if not load_dummynet(fork) and fork:
-            syslog.syslog(syslog.LOG_WARNING, 'loading %s failed, using the stock dummynet' % ST_KMOD)
+            syslog.syslog(syslog.LOG_WARNING, 'loading %s failed, using the stock dummynet' % (st_file() or 'dummynet_st.ko'))
         # a crash from here on with the fork in keeps it out at the next boot
         st_active(st_loaded())
         if not pipes and st_loaded():

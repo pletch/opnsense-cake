@@ -24,10 +24,10 @@
 # ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
 # POSSIBILITY OF SUCH DAMAGE.
 
-# Build both packages from scratch on FreeBSD (or OPNsense) of the series'
-# release, as the CI does: opnsense/src and opnsense/plugins at the commits
-# in build.conf, and the dummynet.ko of the kernel set it names, which must
-# have the SHA256 it gives. Writes the packages, SHA256SUMS and CONTENTS
+# Build the packages from scratch on FreeBSD (or OPNsense) of the series'
+# release, as the CI does: for each kernel in build.conf, its kernel set,
+# whose dummynet.ko must have the SHA256 given, and opnsense/src at the
+# commit its version names; opnsense/plugins at the commit given. Writes the packages, SHA256SUMS and CONTENTS
 # (the SHA256 of every file in each package) to the output directory.
 #
 #	ci-build.sh output-directory [release tag to compare with]
@@ -50,47 +50,60 @@ SETS=https://pkg.opnsense.org/${ABI}/${SERIES}/sets
 WRK=$(mktemp -d -t cake-ci)
 trap 'rm -rf "${WRK}"' EXIT
 
-echo ">>> dummynet.ko from ${SETS}/${KSET}"
-fetch -qo "${WRK}/${KSET}" "${SETS}/${KSET}"
-mkdir "${WRK}/kernel"
-tar -xf "${WRK}/${KSET}" -C "${WRK}/kernel" ./boot/kernel/dummynet.ko ./boot/kernel/kernel
-# the package records this dummynet.ko as the one the module matches, so it
-# has to be the one the pinned sources are known to match
-DIGEST=$(sha256 -q "${WRK}/kernel/boot/kernel/dummynet.ko")
-if [ "${DIGEST}" != "${DUMMYNET_SHA256}" ]; then
-	echo ">>> ${KSET} has dummynet.ko ${DIGEST}, build.conf expects ${DUMMYNET_SHA256}" >&2
-	exit 1
-fi
+# each kernel of build.conf: its kernel set, whose dummynet.ko must have the
+# SHA256 given, and whose version string ("FreeBSD 15.1-RELEASE-p6
+# stable/26.7-n284176-c962f76493b6 SMP") must name the commit given; the
+# packages record it. Its sources, at that commit, build its modules. One
+# line per kernel in ${WRK}/sets for the package builds: a name (the kernel
+# set's version), the source tree, the dummynet.ko, its version string's file
+: > "${WRK}/sets"
+echo "${KERNELS}" | awk 'NF == 3' > "${WRK}/kernels"
+[ -s "${WRK}/kernels" ] || { echo ">>> build.conf lists no KERNELS" >&2; exit 1; }
+I=0
+while read -r KSET DUMMYNET_SHA256 COMMIT <&3; do
+	I=$((I + 1))
+	NAME=$(echo "${KSET}" | sed -n 's/^kernel-\(.*\)-[a-z0-9]*\.txz$/\1/p')
+	[ -n "${NAME}" ] || { echo ">>> ${KSET}: not a kernel set name" >&2; exit 1; }
+	K="${WRK}/kernel${I}"
+	echo ">>> dummynet.ko from ${SETS}/${KSET}"
+	mkdir "${K}"
+	fetch -qo "${K}/${KSET}" "${SETS}/${KSET}"
+	tar -xf "${K}/${KSET}" -C "${K}" ./boot/kernel/dummynet.ko ./boot/kernel/kernel
+	rm "${K}/${KSET}"
+	# the package records this dummynet.ko as one the modules match, so it
+	# has to be the one the pinned sources are known to match
+	DIGEST=$(sha256 -q "${K}/boot/kernel/dummynet.ko")
+	if [ "${DIGEST}" != "${DUMMYNET_SHA256}" ]; then
+		echo ">>> ${KSET} has dummynet.ko ${DIGEST}, build.conf expects ${DUMMYNET_SHA256}" >&2
+		exit 1
+	fi
+	strings "${K}/boot/kernel/kernel" | grep -m 1 -E '^FreeBSD [0-9]+\.[0-9]+-[A-Z]+' > "${K}/version"
+	KCOMMIT=$(sed -n 's/.*-n[0-9]*-\([0-9a-f]\{7,\}\) .*/\1/p' "${K}/version")
+	echo ">>> ${KSET}: $(cat "${K}/version")"
+	case "${KCOMMIT:-none}" in
+	none)
+		echo ">>> no source commit in ${KSET}'s kernel version" >&2
+		exit 1
+		;;
+	esac
+	case "${COMMIT}" in
+	"${KCOMMIT}"*)
+		;;
+	*)
+		echo ">>> ${KSET} is built from opnsense/src ${KCOMMIT}, build.conf pins ${COMMIT}" >&2
+		exit 1
+		;;
+	esac
+	echo ">>> opnsense/src ${COMMIT}"
+	git clone -q --filter=blob:none --no-checkout --sparse -b "stable/${SERIES}" \
+	    https://github.com/opnsense/src.git "${WRK}/src${I}"
+	git -C "${WRK}/src${I}" sparse-checkout set sys sbin/ipfw share/mk
+	git -C "${WRK}/src${I}" checkout -q "${COMMIT}"
+	echo "${NAME} ${WRK}/src${I} ${K}/boot/kernel/dummynet.ko ${K}/version" >> "${WRK}/sets"
+done 3< "${WRK}/kernels"
 
-# the kernel the packages are built for, as its version string: "FreeBSD
-# 15.1-RELEASE-p6 stable/26.7-n284176-c962f76493b6 SMP". The packages
-# record it, and the commit it names must be SRC_COMMIT
-KERNEL_VERSION=$(strings "${WRK}/kernel/boot/kernel/kernel" | grep -m 1 -E '^FreeBSD [0-9]+\.[0-9]+-[A-Z]+')
-KCOMMIT=$(echo "${KERNEL_VERSION}" | sed -n 's/.*-n[0-9]*-\([0-9a-f]\{7,\}\) .*/\1/p')
-echo ">>> ${KSET}: ${KERNEL_VERSION}"
-case "${KCOMMIT:-none}" in
-none)
-	echo ">>> no source commit in ${KSET}'s kernel version" >&2
-	exit 1
-	;;
-esac
-case "${SRC_COMMIT}" in
-"${KCOMMIT}"*)
-	;;
-*)
-	echo ">>> ${KSET} is built from opnsense/src ${KCOMMIT}, build.conf pins ${SRC_COMMIT}" >&2
-	exit 1
-	;;
-esac
-
-echo ">>> opnsense/src ${SRC_COMMIT}"
-git clone -q --filter=blob:none --no-checkout --sparse -b "stable/${SERIES}" \
-    https://github.com/opnsense/src.git "${WRK}/src"
-git -C "${WRK}/src" sparse-checkout set sys sbin/ipfw share/mk
-git -C "${WRK}/src" checkout -q "${SRC_COMMIT}"
-
-SRCDIR="${WRK}/src" DUMMYNET="${WRK}/kernel/boot/kernel/dummynet.ko" \
-    KERNEL_VERSION="${KERNEL_VERSION}" ST_ALSO_DUMMYNET="${ST_ALSO_DUMMYNET:-}" \
+# dnctl and the licence texts from the newest kernel's source
+SETS_FILE="${WRK}/sets" SRCDIR="${WRK}/src${I}" ST_ALSO_DUMMYNET="${ST_ALSO_DUMMYNET:-}" \
     SERIES="${SERIES}" PLUGINS_COMMIT="${PLUGINS_COMMIT}" \
     PLUGINS_TREE="${WRK}/plugins" sh "${HERE}/build.sh" "${OUT}"
 
@@ -107,7 +120,8 @@ contents() {
 cd "${OUT}"
 sha256 -r *.pkg | sed 's/ /  /' > SHA256SUMS
 contents "${OUT}" > CONTENTS
-echo ">>> Built from ${SERIES} src ${SRC_COMMIT} plugins ${PLUGINS_COMMIT} with ${KSET}:"
+echo ">>> Built for ${SERIES} with plugins ${PLUGINS_COMMIT}, kernels:"
+awk '{ print "    " $1 }' "${WRK}/sets"
 cat SHA256SUMS
 grep -E 'dn_cake.ko|dummynet_st.ko|libexec/cake/dnctl' CONTENTS
 
