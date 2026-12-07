@@ -58,11 +58,23 @@ digests over a connection (`plugin/sign-server.py`).
    new version, not a re-tag.
 
    The `packages` workflow runs the tests and compiles every variant of
-   the scheduler (`test/build-variants.sh`), then builds the three packages in a
-   FreeBSD VM from the commits and the kernel set pinned in
-   `plugin/build.conf` (it fails if the kernel set's `dummynet.ko` is not
-   the pinned one), attests their provenance, and creates a draft release
-   with the packages and `SHA256SUMS`.
+   the scheduler (`test/build-variants.sh`), then the release gate
+   (`plugin/gate.sh`): it fails unless `plugin/build.conf`'s `KERNELS`
+   has the kernel of the OPNsense release firmware updates install, and
+   warns about a newer kernel OPNsense has published but not released.
+   Then it builds the three packages in a FreeBSD VM, with modules for
+   each kernel in `KERNELS` from its own source commit (it fails if a
+   kernel set's `dummynet.ko` or version string is not the pinned one),
+   attests their provenance, and creates a draft release with the
+   packages and `SHA256SUMS`.
+
+   Which kernels: the one of the current OPNsense release and, once
+   `opnsense-watch` reports it, the next one OPNsense has published ahead
+   of its release (`sh plugin/kernels.sh` lists both). A kernel set
+   appears in OPNsense's `sets/` some days before the release that
+   installs it: it is not released until the `opnsense` package in the
+   update repository has its version. Drop a kernel once no supported
+   OPNsense release installs it.
 4. Check the draft's packages: install them on the bench, and if you like,
    rebuild them yourself with `plugin/ci-build.sh` and compare
    `SHA256SUMS`: the builds are reproducible to the byte, and the packages

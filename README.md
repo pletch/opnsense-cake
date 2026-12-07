@@ -70,12 +70,15 @@ updates. By default it uses the stock dummynet with `dn_cake.ko`. Ticking
 kernel at runtime: the wrapper swaps a forked dummynet (`dummynet_st.ko`, in
 beta) in for the stock `dummynet.ko`. There are three packages:
 
-- **`cake-kmod`**: `/boot/modules/dn_cake.ko`, and a dnctl that can set CAKE
-  parameters, in `/usr/local/libexec/cake/`. It is built for one OPNsense
-  series (26.7 is FreeBSD 15.1) and records that release.
+- **`cake-kmod`**: `dn_cake.ko`, one for each OPNsense kernel the release
+  is built for (`/boot/modules/cake-kmod/<kernel>/`, from 1.5.19), and a
+  dnctl that can set CAKE parameters, in `/usr/local/libexec/cake/`. It is
+  built for one OPNsense series (26.7 is FreeBSD 15.1) and records that
+  release.
 - **`dummynet-st`** (beta, off by default): `/boot/modules/dummynet_st.ko`,
   dummynet with CAKE built in that releases packets between clock ticks
-  ([SUBTICK.md](SUBTICK.md)), built and checked like `cake-kmod`. Nothing
+  ([SUBTICK.md](SUBTICK.md)), built and checked like `cake-kmod`, one for
+  each kernel. Nothing
   loads it at boot: the wrapper swaps it in for the stock `dummynet.ko`
   while CAKE entries are enabled (or, with *Sub-tick release for* set to
   *All pipes*, whenever the shaper has pipes, so FQ-CoDel and the other
@@ -96,10 +99,13 @@ scheduler.
 ### Install the packages
 
 The packages are ready built for **OPNsense 26.7 (amd64)**, so there is
-nothing to build. Each release matches the `dummynet.ko` of one OPNsense
-kernel (1.5.17: 26.7.8's, which 26.7.9 and 26.7.10 also ship) and keeps
-working on later 26.7 kernels until OPNsense changes that file. On an older kernel the plugin leaves the pipes
-on their own scheduler, so update OPNsense first. They are in a signed
+nothing to build. From 1.5.19, a release carries modules for the kernel of
+the current OPNsense release and, once OPNsense has published it ahead of
+its release, for the next one, so updating OPNsense and the packages in
+either order keeps CAKE. Up to 1.5.17, a release matched one kernel's
+`dummynet.ko` (1.5.17: 26.7.8's, which 26.7.9 and 26.7.10 also ship).
+On a kernel a release has no modules for, the plugin leaves the pipes on
+their own scheduler. They are in a signed
 package repository, and attached to
 the [releases](https://github.com/pletch/opnsense-cake/releases).
 
@@ -199,6 +205,9 @@ Then:
 stock dummynet with `dn_cake.ko`. Ticked, `dummynet-st` and its own CAKE release
 packets between clock ticks. A setting already saved as on stays on through an
 upgrade: from os-cake 1.4.15 the default only applies where none is saved.
+From `dummynet-st` 1.0.19 its clock tick also stops while no pipe has anything
+to release, so an idle firewall's CPU can sleep instead of waking 1000 times a
+second; `sysctl net.inet.ip.dummynet.tick_park=0` keeps it ticking as before.
 
 An OPNsense maintainer has built a snapshot kernel with this project's CAKE
 inside its `dummynet.ko`, as a step towards CAKE in OPNsense itself. It is a test
@@ -506,15 +515,19 @@ privately, as described in [`SECURITY.md`](SECURITY.md).
 - **Compatibility is checked against the exact `dummynet.ko`.** The module
   depends on dummynet's internal structures, which no interface version
   covers. From `cake-kmod` 1.3, the package records the SHA256 of the
-  `dummynet.ko` it was built against, and the plugin only loads CAKE if the
-  `dummynet.ko` in use matches (as well as the FreeBSD release). OPNsense
+  `dummynet.ko` it was built against (from 1.5.19, one per kernel it has a
+  module for), and the plugin only loads CAKE if the `dummynet.ko` in use
+  matches (as well as the FreeBSD release). OPNsense
   builds its kernels reproducibly: 26.7 and 26.7.7, 485 commits apart, ship
   a byte-identical `dummynet.ko`. So the file changes only when dummynet or
   a header it uses does, and an OPNsense update that changes it switches
   the pipes back to their own scheduler, with the reason on the CAKE page,
-  until `cake-kmod` is rebuilt. A CI job checks OPNsense's newest kernel
-  set every day and opens an issue when its `dummynet.ko` changes, so a
-  rebuilt release can follow. With `cake-kmod` 1.0 or 1.1 only the
+  until `cake-kmod` is rebuilt. A CI job checks every day which kernel
+  the current OPNsense release installs, and the next kernel OPNsense has
+  published ahead of its release, and opens an issue when the latest
+  release has no modules for either, so a release with them can come
+  before OPNsense's. No release is built without modules for the kernel
+  of the current OPNsense release (a check in CI). With `cake-kmod` 1.0 or 1.1 only the
   release is checked.
 - **CAKE is not used on pipes with a mask.** A mask creates a scheduler
   instance per host, and each CAKE instance allocates its flow tables (up to

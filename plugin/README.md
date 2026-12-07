@@ -45,9 +45,11 @@ On an OPNsense machine of the target series (a VM will do), as root:
 ### Rebuild a release exactly
 
 `ci-build.sh` builds the packages the way the CI does, from scratch on
-OPNsense or on FreeBSD of the series' release (15.1 for 26.7): it fetches
-`opnsense/src` and `opnsense/plugins` at the commits in `build.conf`, takes
-`dummynet.ko` from OPNsense's newest kernel set for the series, and needs
+OPNsense or on FreeBSD of the series' release (15.1 for 26.7): for each
+kernel in `build.conf`'s `KERNELS` it fetches the kernel set, checks its
+`dummynet.ko` against the SHA256 given and its version against the
+`opnsense/src` commit given, and builds that kernel's modules from that
+commit; `opnsense/plugins` comes from the commit in `build.conf`. It needs
 `git`. The builds are reproducible, so the result can be checked against a
 release:
 
@@ -139,6 +141,9 @@ in a VM*.
   `dummynet.ko` otherwise; `sysctl net.inet.ip.dummynet.release_us` gives
   its interval, and `release_wakeups`, `release_late_us` and
   `release_late_max` next to it how its releases between ticks run.
+  From dummynet-st 1.0.19, `tick_parks` and `tick_wakes` count how often
+  its tick stopped while idle and started again (`tick_park`, 1 by
+  default; 0 ticks always, as the stock dummynet does).
 - Below the pipes, the page shows each CAKE pipe's statistics per tin, as
   `tc -s qdisc` does on Linux, refreshed every 5 seconds. The same numbers
   come from `sysctl net.inet.ip.dummynet.cake.stats` (cake-kmod 1.3 on).

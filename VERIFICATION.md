@@ -438,9 +438,11 @@ scripts are in [`test/`](test/); the design they test is in
 - Builds and CI (after 1.4.4):
   - `plugin/ci-build.sh` builds both packages from scratch, from the
     `opnsense/src` and `opnsense/plugins` commits in `plugin/build.conf`
-    and the `dummynet.ko` of the kernel set pinned there with its SHA256
-    (26.7.8, the same file as 26.7's); a kernel set whose `dummynet.ko`
-    differs fails the build, before anything is compiled. On the test VM, in 80 s, its `dn_cake.ko` is byte for
+    and the `dummynet.ko` of the kernel sets pinned there with their
+    SHA256 (26.7.8, the same file as 26.7's; from 1.5.19 one set of
+    modules per kernel, each from its own source commit); a kernel set
+    whose `dummynet.ko` differs fails the build, before anything is
+    compiled. On the test VM, in 80 s, its `dn_cake.ko` is byte for
     byte the 1.4.4 release's. Two builds give byte-identical packages: every
     file gets the commit's time, and `dnctl` is built without a separate
     debug file, whose CRC in the binary depended on the build directory

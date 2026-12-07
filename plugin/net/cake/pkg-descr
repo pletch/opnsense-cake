@@ -14,29 +14,35 @@ built in, the plugin uses that CAKE, and sub-tick release replaces it.
 Plugin Changelog
 ================
 
-1.4.18
+1.4.19
 
-* Built for OPNsense 26.7.11, whose kernel has a new dummynet.ko. The
-  1.4.17 modules do not load on it: the shaper ran on the stock dummynet
-  and each pipe on its own scheduler until this update
-* dummynet-st 1.0.18 carries 26.7.11's dummynet fix: a configuration
-  command shorter than the structure it names is refused instead of
-  read past its end
-* dummynet-st 1.0.18: the clock tick stops when no pipe has anything to
+* Modules for more than one OPNsense kernel: cake-kmod 1.5.19 and
+  dummynet-st 1.0.19 carry them for OPNsense 26.7.8 to 26.7.10, which
+  ship the same dummynet.ko, and for 26.7.11, whose kernel has a new one.
+  os-cake 1.4.19 loads the set matching the kernel in use, so OPNsense
+  and the packages can be updated in either order without losing CAKE.
+  Up to 1.4.17, the modules matched one kernel only, and on another the
+  shaper ran each pipe on its own scheduler until the next release
+* dummynet-st 1.0.19, for 26.7.11: carries that kernel's dummynet fix,
+  which refuses a configuration command shorter than the structure it
+  names instead of reading past its end
+* dummynet-st 1.0.19: the clock tick stops when no pipe has anything to
   release, and starts again with the next packet, so an idle firewall's
-  CPU sleeps instead of waking 1000 times a second (about 1000 to 25-50
+  CPU sleeps instead of waking 1000 times a second (about 1000 to 15-55
   timer interrupts a second on an idle 4-vCPU VM). A pipe whose only
   delay left is its last packet's no longer sets a timer for it.
   sysctl net.inet.ip.dummynet.tick_park=0 and release_idle_debt=0 turn
   each off
-* cake-kmod 1.5.18 and dummynet-st 1.0.18 (their CAKE): on a pipe without
+* cake-kmod 1.5.19 and dummynet-st 1.0.19 (their CAKE): on a pipe without
   a bandwidth, the tins share as in sch_cake (a fixed quantum per tin
   instead of 16 times its rate share), and dequeue no longer stops while
   a tin still holds packets, which could leave packets waiting for other
   traffic. With dummynet on layer 2, only IPv4 and IPv6 frames are
   parsed, ACK-filtered, washed or marked. A filtered ACK counts in the
   tin's ack_drops, as in sch_cake, no longer in its drops
-* os-cake 1.4.18: unchanged
+* 1.5.18 (cake-kmod 1.5.18, dummynet-st 1.0.18, os-cake 1.4.18) was tagged
+  but not released: built for 26.7.11 only, it would not have loaded CAKE
+  on 26.7.10, the OPNsense release at the time
 
 1.4.17
 

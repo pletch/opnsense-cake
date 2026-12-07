@@ -5,7 +5,8 @@ page; nothing loads it at boot. Its tick stops while no pipe has anything
 to release (net.inet.ip.dummynet.tick_park, release_idle_debt; 1 by
 default, 0 ticks as the stock dummynet does).
 
-The module is built for one FreeBSD release and replaces one stock
-dummynet.ko, whose SHA256 it records. os-cake does not load it on another
-release or with another dummynet.ko, and uses the stock dummynet and
-dn_cake.ko instead.
+The module is built for one FreeBSD release, once for each OPNsense
+kernel the release supports, and replaces that kernel's stock dummynet.ko,
+whose SHA256 it records. os-cake loads the one matching the dummynet.ko on
+disk, and none on another release or with another dummynet.ko: it then
+uses the stock dummynet and dn_cake.ko instead.
