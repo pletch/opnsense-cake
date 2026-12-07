@@ -71,7 +71,7 @@ kernel at runtime: the wrapper swaps a forked dummynet (`dummynet_st.ko`, in
 beta) in for the stock `dummynet.ko`. There are three packages:
 
 - **`cake-kmod`**: `dn_cake.ko`, one for each OPNsense kernel the release
-  is built for (`/boot/modules/cake-kmod/<kernel>/`, from 1.5.19), and a
+  is built for (`/usr/local/libexec/cake/kernels/<kernel>/`, from 1.5.19), and a
   dnctl that can set CAKE parameters, in `/usr/local/libexec/cake/`. It is
   built for one OPNsense series (26.7 is FreeBSD 15.1) and records that
   release.

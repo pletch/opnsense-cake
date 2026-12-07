@@ -37,7 +37,7 @@ CONFIG = '/conf/config.xml'
 # cake-kmod 1.5.19 on: a set per kernel it is built for, <name>/dn_cake.ko with that
 # kernel's dummynet.sha256 and kernel.version; the set listing the dummynet.ko in use
 # is the one loaded. Before 1.5.19, one dn_cake.ko (KMOD) and the files below
-KMOD_SETS = '/boot/modules/cake-kmod'
+KMOD_SETS = '/usr/local/libexec/cake/kernels'
 KMOD = '/boot/modules/dn_cake.ko'
 KMOD_KERNEL = '/usr/local/libexec/cake/kernel'
 KMOD_DUMMYNET = '/usr/local/libexec/cake/dummynet.sha256'
@@ -54,7 +54,7 @@ ACTIVE = '/var/run/cake.pid'
 # ticks (SUBTICK.md), loaded instead of dummynet.ko and dn_cake.ko
 ST_KMOD = '/boot/modules/dummynet_st.ko'
 # dummynet-st 1.0.19 on: a set per kernel, as cake-kmod's (KMOD_SETS)
-ST_SETS = '/boot/modules/dummynet-st'
+ST_SETS = '/usr/local/libexec/dummynet-st/kernels'
 IPFW_RULES = '/usr/local/etc/ipfw.rules'
 ST_KERNEL = '/usr/local/libexec/dummynet-st/kernel'
 ST_DUMMYNET = '/usr/local/libexec/dummynet-st/dummynet.sha256'

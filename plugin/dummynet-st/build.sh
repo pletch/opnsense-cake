@@ -53,15 +53,15 @@ if [ -z "${SETS_FILE:-}" ]; then
 	echo "local ${SRCDIR} ${DUMMYNET:-/boot/kernel/dummynet.ko} ${WRK}/version" > "${SETS_FILE}"
 fi
 
-# per kernel, in /boot/modules/dummynet-st/<name>/, as cake-kmod: the
+# per kernel, in /usr/local/libexec/dummynet-st/kernels/<name>/, as cake-kmod: the
 # module, the version string of the kernel it is built for, and the SHA256
 # of the stock dummynet.ko it replaces, one per line: that kernel's, and any
 # others it is tested on (build.conf's ST_ALSO_DUMMYNET)
-mkdir -p "${STAGE}/boot/modules/dummynet-st" "${STAGE}/usr/local/libexec/dummynet-st" \
+mkdir -p "${STAGE}/usr/local/libexec/dummynet-st/kernels" \
     "${STAGE}/usr/local/share/licenses/dummynet-st"
 while read -r NAME SRC DN VERSION_FILE <&3; do
 	echo ">>> Building dummynet_st.ko for ${NAME}: $(cat "${VERSION_FILE}")"
-	SET=${STAGE}/boot/modules/dummynet-st/${NAME}
+	SET=${STAGE}/usr/local/libexec/dummynet-st/kernels/${NAME}
 	mkdir -p "${SET}"
 	SRCDIR="${SRC}" sh "${TOP}/patches/dummynet-subtick/build.sh" "${WRK}" < /dev/null
 	install -m 555 "${WRK}/dummynet_st.ko" "${SET}/dummynet_st.ko"
@@ -108,7 +108,7 @@ desc: <<EOD
 $(cat "$(dirname "$0")/pkg-descr")
 EOD
 scripts: {
-  post-install: "kldxref /boot/modules; if [ -f /usr/local/opnsense/scripts/cake/dnctl.py -a -x /usr/local/sbin/configctl ]; then echo Reloading traffic shaper; /usr/local/sbin/configctl shaper reload; fi"
+  post-install: "rm -f /boot/modules/dummynet_st.ko; kldxref /boot/modules; if [ -f /usr/local/opnsense/scripts/cake/dnctl.py -a -x /usr/local/sbin/configctl ]; then echo Reloading traffic shaper; /usr/local/sbin/configctl shaper reload; fi"
   pre-deinstall: "if kldstat -q -n dummynet_st.ko; then ipfw -q pipe flush; ipfw -q sched flush; ipfw -q queue flush; kldunload -n dummynet_st.ko && kldload dummynet; fi"
   post-deinstall: "kldxref /boot/modules; if [ -x /usr/local/sbin/configctl ]; then echo Reloading traffic shaper; /usr/local/sbin/configctl shaper reload; fi"
 }
@@ -123,4 +123,4 @@ if [ -n "${SOURCE_DATE_EPOCH:-}" ]; then
 	EPOCH="-t ${SOURCE_DATE_EPOCH}"
 fi
 pkg create ${EPOCH} -M "${WRK}/+MANIFEST" -r "${STAGE}" -p "${WRK}/plist" -o "${OUT}"
-echo ">>> Created ${OUT}/dummynet-st-${VERSION}.pkg for FreeBSD $(cat "${STAGE}/usr/local/libexec/dummynet-st/kernel"), kernels: $(ls "${STAGE}/boot/modules/dummynet-st" | tr '\n' ' ')"
+echo ">>> Created ${OUT}/dummynet-st-${VERSION}.pkg for FreeBSD $(cat "${STAGE}/usr/local/libexec/dummynet-st/kernel"), kernels: $(ls "${STAGE}/usr/local/libexec/dummynet-st/kernels" | tr '\n' ' ')"

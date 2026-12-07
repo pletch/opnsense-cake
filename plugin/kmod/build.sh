@@ -63,13 +63,15 @@ if [ -z "${SETS_FILE:-}" ]; then
 	echo "local ${SRCDIR} ${DUMMYNET:-/boot/kernel/dummynet.ko} ${WRK}/version" > "${SETS_FILE}"
 fi
 
-# per kernel, in /boot/modules/cake-kmod/<name>/: dn_cake.ko, the version
+# per kernel, in /usr/local/libexec/cake/kernels/<name>/: dn_cake.ko, the version
 # string of the kernel it is built for (for the CAKE page to name), and the
 # SHA256 of the dummynet.ko it is built against. The module depends on
 # dummynet's internal structures, which only show in that file (OPNsense
 # builds its kernels reproducibly, so it changes only when dummynet or a
-# header it uses does); os-cake loads the one listing the dummynet.ko in use
-mkdir -p "${STAGE}/boot/modules/cake-kmod" "${STAGE}/usr/local/libexec/cake" \
+# header it uses does); os-cake loads the one listing the dummynet.ko in use,
+# by its path. Not under /boot/modules: kldxref, at boot and after installs,
+# would write a linker.hints into every directory there, which no package owns
+mkdir -p "${STAGE}/usr/local/libexec/cake/kernels" \
     "${STAGE}/usr/local/share/licenses/cake-kmod"
 while read -r NAME SRC DN VERSION_FILE <&3; do
 	echo ">>> Building dn_cake.ko for ${NAME}: $(cat "${VERSION_FILE}")"
@@ -77,7 +79,7 @@ while read -r NAME SRC DN VERSION_FILE <&3; do
 		echo ">>> ${SRC} has a patched dummynet, cake-kmod is for the stock one" >&2
 		exit 1
 	fi
-	SET=${STAGE}/boot/modules/cake-kmod/${NAME}
+	SET=${STAGE}/usr/local/libexec/cake/kernels/${NAME}
 	mkdir -p "${SET}"
 	rm -rf "${WRK}/kmod"
 	cp -R "${TOP}/sys" "${WRK}/kmod"
@@ -127,7 +129,7 @@ desc: <<EOD
 $(cat "$(dirname "$0")/pkg-descr")
 EOD
 scripts: {
-  post-install: "kldxref /boot/modules; if [ -f /usr/local/opnsense/scripts/cake/dnctl.py -a -x /usr/local/sbin/configctl ]; then echo Reloading traffic shaper; /usr/local/sbin/configctl shaper reload; fi"
+  post-install: "rm -f /boot/modules/dn_cake.ko; kldxref /boot/modules; if [ -f /usr/local/opnsense/scripts/cake/dnctl.py -a -x /usr/local/sbin/configctl ]; then echo Reloading traffic shaper; /usr/local/sbin/configctl shaper reload; fi"
   post-deinstall: "kldunload -n dn_cake.ko 2> /dev/null; kldxref /boot/modules"
 }
 EOM
@@ -142,4 +144,4 @@ if [ -n "${SOURCE_DATE_EPOCH:-}" ]; then
 	EPOCH="-t ${SOURCE_DATE_EPOCH}"
 fi
 pkg create ${EPOCH} -M "${WRK}/+MANIFEST" -r "${STAGE}" -p "${WRK}/plist" -o "${OUT}"
-echo ">>> Created ${OUT}/cake-kmod-${VERSION}.pkg for FreeBSD $(cat "${STAGE}/usr/local/libexec/cake/kernel"), kernels: $(ls "${STAGE}/boot/modules/cake-kmod" | tr '\n' ' ')"
+echo ">>> Created ${OUT}/cake-kmod-${VERSION}.pkg for FreeBSD $(cat "${STAGE}/usr/local/libexec/cake/kernel"), kernels: $(ls "${STAGE}/usr/local/libexec/cake/kernels" | tr '\n' ' ')"
