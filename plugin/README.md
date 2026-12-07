@@ -139,6 +139,9 @@ in a VM*.
   `dummynet.ko` otherwise; `sysctl net.inet.ip.dummynet.release_us` gives
   its interval, and `release_wakeups`, `release_late_us` and
   `release_late_max` next to it how its releases between ticks run.
+  From dummynet-st 1.0.18, `tick_parks` and `tick_wakes` count how often
+  its tick stopped while idle and started again (`tick_park`, 1 by
+  default; 0 ticks always, as the stock dummynet does).
 - Below the pipes, the page shows each CAKE pipe's statistics per tin, as
   `tc -s qdisc` does on Linux, refreshed every 5 seconds. The same numbers
   come from `sysctl net.inet.ip.dummynet.cake.stats` (cake-kmod 1.3 on).

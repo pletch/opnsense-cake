@@ -96,7 +96,10 @@ scheduler.
 ### Install the packages
 
 The packages are ready built for **OPNsense 26.7 (amd64)**, so there is
-nothing to build. They are in a signed package repository, and attached to
+nothing to build. Each release matches the `dummynet.ko` of one OPNsense
+kernel (1.5.18: 26.7.11's) and keeps working on later 26.7 kernels until
+OPNsense changes that file. On an older kernel the plugin leaves the pipes
+on their own scheduler, so update OPNsense first. They are in a signed package repository, and attached to
 the [releases](https://github.com/pletch/opnsense-cake/releases).
 
 **From the repository** (recommended): bring OPNsense up to date first (the
@@ -195,10 +198,14 @@ Then:
 stock dummynet with `dn_cake.ko`. Ticked, `dummynet-st` and its own CAKE release
 packets between clock ticks. A setting already saved as on stays on through an
 upgrade: from os-cake 1.4.15 the default only applies where none is saved.
+From `dummynet-st` 1.0.18 its clock tick also stops while no pipe has anything
+to release, so an idle firewall's CPU can sleep instead of waking 1000 times a
+second; `sysctl net.inet.ip.dummynet.tick_park=0` keeps it ticking as before.
 
 An OPNsense maintainer has built a snapshot kernel with this project's CAKE
 inside its `dummynet.ko`, as a step towards CAKE in OPNsense itself. It is a test
-build, from the `cake` branch of `opnsense/src`, not a supported release. To try it:
+build, from the `cake` branch of `opnsense/src` and based on 26.7.8, not a supported
+release. To try it:
 
 ```
 opnsense-update -zbkr 26.7.8_4
@@ -245,7 +252,7 @@ back, so run the commands again after either.
 Back to the stock kernel:
 
 ```
-opnsense-update -bkr 26.7.8
+opnsense-update -bkr 26.7.11
 reboot
 ```
 
@@ -507,7 +514,9 @@ privately, as described in [`SECURITY.md`](SECURITY.md).
   a byte-identical `dummynet.ko`. So the file changes only when dummynet or
   a header it uses does, and an OPNsense update that changes it switches
   the pipes back to their own scheduler, with the reason on the CAKE page,
-  until `cake-kmod` is rebuilt. With `cake-kmod` 1.0 or 1.1 only the
+  until `cake-kmod` is rebuilt. A CI job checks OPNsense's newest kernel
+  set every day and opens an issue when its `dummynet.ko` changes, so a
+  rebuilt release can follow. With `cake-kmod` 1.0 or 1.1 only the
   release is checked.
 - **CAKE is not used on pipes with a mask.** A mask creates a scheduler
   instance per host, and each CAKE instance allocates its flow tables (up to
