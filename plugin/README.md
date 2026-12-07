@@ -71,10 +71,10 @@ versions of that release):
 
 ```sh
 cd /tmp
-fetch https://github.com/pletch/opnsense-cake/releases/download/v1.5.18/cake-kmod-1.5.18.pkg
-fetch https://github.com/pletch/opnsense-cake/releases/download/v1.5.18/dummynet-st-1.0.18.pkg
-fetch https://github.com/pletch/opnsense-cake/releases/download/v1.5.18/os-cake-1.4.18.pkg
-fetch https://github.com/pletch/opnsense-cake/releases/download/v1.5.18/SHA256SUMS
+fetch https://github.com/pletch/opnsense-cake/releases/download/v1.5.17/cake-kmod-1.5.17.pkg
+fetch https://github.com/pletch/opnsense-cake/releases/download/v1.5.17/dummynet-st-1.0.17.pkg
+fetch https://github.com/pletch/opnsense-cake/releases/download/v1.5.17/os-cake-1.4.17.pkg
+fetch https://github.com/pletch/opnsense-cake/releases/download/v1.5.17/SHA256SUMS
 sha256sum -c SHA256SUMS
 ```
 
@@ -139,9 +139,6 @@ in a VM*.
   `dummynet.ko` otherwise; `sysctl net.inet.ip.dummynet.release_us` gives
   its interval, and `release_wakeups`, `release_late_us` and
   `release_late_max` next to it how its releases between ticks run.
-  From dummynet-st 1.0.18, `tick_parks` and `tick_wakes` count how often
-  its tick stopped while idle and started again (`tick_park`, 1 by
-  default; 0 ticks always, as the stock dummynet does).
 - Below the pipes, the page shows each CAKE pipe's statistics per tin, as
   `tc -s qdisc` does on Linux, refreshed every 5 seconds. The same numbers
   come from `sysctl net.inet.ip.dummynet.cake.stats` (cake-kmod 1.3 on).

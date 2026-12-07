@@ -97,8 +97,8 @@ scheduler.
 
 The packages are ready built for **OPNsense 26.7 (amd64)**, so there is
 nothing to build. Each release matches the `dummynet.ko` of one OPNsense
-kernel (1.5.18: 26.7.11's) and keeps working on later 26.7 kernels until
-OPNsense changes that file. On an older kernel the plugin leaves the pipes
+kernel (1.5.17: 26.7.8's, which 26.7.9 and 26.7.10 also ship) and keeps
+working on later 26.7 kernels until OPNsense changes that file. On an older kernel the plugin leaves the pipes
 on their own scheduler, so update OPNsense first. They are in a signed
 package repository, and attached to
 the [releases](https://github.com/pletch/opnsense-cake/releases).
@@ -148,14 +148,14 @@ files moves over to the repository with
 
 ```sh
 cd /tmp
-fetch https://github.com/pletch/opnsense-cake/releases/download/v1.5.18/cake-kmod-1.5.18.pkg
-fetch https://github.com/pletch/opnsense-cake/releases/download/v1.5.18/dummynet-st-1.0.18.pkg
-fetch https://github.com/pletch/opnsense-cake/releases/download/v1.5.18/os-cake-1.4.18.pkg
-fetch https://github.com/pletch/opnsense-cake/releases/download/v1.5.18/SHA256SUMS
+fetch https://github.com/pletch/opnsense-cake/releases/download/v1.5.17/cake-kmod-1.5.17.pkg
+fetch https://github.com/pletch/opnsense-cake/releases/download/v1.5.17/dummynet-st-1.0.17.pkg
+fetch https://github.com/pletch/opnsense-cake/releases/download/v1.5.17/os-cake-1.4.17.pkg
+fetch https://github.com/pletch/opnsense-cake/releases/download/v1.5.17/SHA256SUMS
 sha256sum -c SHA256SUMS
-pkg add cake-kmod-1.5.18.pkg
-pkg add dummynet-st-1.0.18.pkg
-pkg add os-cake-1.4.18.pkg
+pkg add cake-kmod-1.5.17.pkg
+pkg add dummynet-st-1.0.17.pkg
+pkg add os-cake-1.4.17.pkg
 /usr/local/opnsense/scripts/firmware/register.php install os-cake
 ```
 
@@ -199,9 +199,6 @@ Then:
 stock dummynet with `dn_cake.ko`. Ticked, `dummynet-st` and its own CAKE release
 packets between clock ticks. A setting already saved as on stays on through an
 upgrade: from os-cake 1.4.15 the default only applies where none is saved.
-From `dummynet-st` 1.0.18 its clock tick also stops while no pipe has anything
-to release, so an idle firewall's CPU can sleep instead of waking 1000 times a
-second; `sysctl net.inet.ip.dummynet.tick_park=0` keeps it ticking as before.
 
 An OPNsense maintainer has built a snapshot kernel with this project's CAKE
 inside its `dummynet.ko`, as a step towards CAKE in OPNsense itself. It is a test
@@ -253,7 +250,7 @@ back, so run the commands again after either.
 Back to the stock kernel:
 
 ```
-opnsense-update -bkr 26.7.11
+opnsense-update -bkr 26.7.10
 reboot
 ```
 
