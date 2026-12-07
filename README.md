@@ -99,7 +99,8 @@ The packages are ready built for **OPNsense 26.7 (amd64)**, so there is
 nothing to build. Each release matches the `dummynet.ko` of one OPNsense
 kernel (1.5.18: 26.7.11's) and keeps working on later 26.7 kernels until
 OPNsense changes that file. On an older kernel the plugin leaves the pipes
-on their own scheduler, so update OPNsense first. They are in a signed package repository, and attached to
+on their own scheduler, so update OPNsense first. They are in a signed
+package repository, and attached to
 the [releases](https://github.com/pletch/opnsense-cake/releases).
 
 **From the repository** (recommended): bring OPNsense up to date first (the
