@@ -73,10 +73,10 @@ versions of that release):
 
 ```sh
 cd /tmp
-fetch https://github.com/pletch/opnsense-cake/releases/download/v1.5.17/cake-kmod-1.5.17.pkg
-fetch https://github.com/pletch/opnsense-cake/releases/download/v1.5.17/dummynet-st-1.0.17.pkg
-fetch https://github.com/pletch/opnsense-cake/releases/download/v1.5.17/os-cake-1.4.17.pkg
-fetch https://github.com/pletch/opnsense-cake/releases/download/v1.5.17/SHA256SUMS
+fetch https://github.com/pletch/opnsense-cake/releases/download/v1.5.19/cake-kmod-1.5.19.pkg
+fetch https://github.com/pletch/opnsense-cake/releases/download/v1.5.19/dummynet-st-1.0.19.pkg
+fetch https://github.com/pletch/opnsense-cake/releases/download/v1.5.19/os-cake-1.4.19.pkg
+fetch https://github.com/pletch/opnsense-cake/releases/download/v1.5.19/SHA256SUMS
 sha256sum -c SHA256SUMS
 ```
 
