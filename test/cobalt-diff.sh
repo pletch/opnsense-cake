@@ -27,15 +27,18 @@ SRCDIR=$WRK/src
 VDEF=
 [ "$CAKE_VARIANT" = upstream ] && VDEF=-DCAKE_UPSTREAM
 # ours: the structs, the 1/sqrt cache and the functions from the Newton
-# step to cobalt_should_drop()
+# step to the end of cobalt_should_drop(), so that nothing the module puts
+# after it (the per-host counters) is built here
 {
 	sed -n '/^struct cobalt_params {/,/^};/p;/^struct cobalt_vars {/,/^};/p' \
 	    "$SRCDIR/dn_sched_cake.h"
 	grep '^#define COBALT_CACHE' "$SRCDIR/dn_sched_cake.c"
 	sed -n '/^static const uint32_t cobalt_rec_inv_sqrt_cache/,/^};/p' \
 	    "$SRCDIR/dn_sched_cake.c"
-	sed -n '/^\/\* one Newton-Raphson step/,/^ \* Update the flow, tin, main queue/p' \
-	    "$SRCDIR/dn_sched_cake.c" | sed '$d' | sed '$d'
+	awk '/^\/\* one Newton-Raphson step/ { p = 1 }
+	    p { print }
+	    p && /^cobalt_should_drop\(/ { f = 1 }
+	    f && /^}/ { exit }' "$SRCDIR/dn_sched_cake.c"
 } > "$WRK/ours-cobalt.inc"
 
 # sch_cake: its structs and everything from the 1/sqrt cache to
