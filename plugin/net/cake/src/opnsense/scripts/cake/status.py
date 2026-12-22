@@ -47,6 +47,9 @@ TINS = {
     4: (['Tin %d' % i for i in range(8)], list(range(8)))
 }
 
+# what a tin's line in the statistics always has; other lines are skipped
+TIN_KEYS = {'sched', 'inst', 'diffserv', 'tin'}
+
 
 def sysctl(name):
     """ read one sysctl, None if it can't be read
@@ -73,6 +76,8 @@ def tin_stats():
             tin = {key: int(value) for key, value in zip(parts[0::2], parts[1::2])}
         except ValueError:
             continue
+        if not TIN_KEYS <= tin.keys():
+            continue  # not a tin's line
         names = TINS.get(tin['diffserv'], ([], []))[0]
         tin['name'] = names[tin['tin']] if tin['tin'] < len(names) else 'Tin %d' % tin['tin']
         result.setdefault(str(tin['sched']), dict()).setdefault(tin['inst'], dict())[tin['tin']] = tin

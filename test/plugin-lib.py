@@ -18,6 +18,7 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'plugin', 'net', 'cake',
                                 'src', 'opnsense', 'scripts', 'cake'))
 import lib  # noqa: E402
+import status  # noqa: E402
 
 # the tests below that do not set up module sets see none: the single-module layout
 lib.KMOD_SETS = lib.ST_SETS = os.path.join(tempfile.gettempdir(), 'cake-test-no-sets', 'none')
@@ -1043,6 +1044,45 @@ class KernelSets(unittest.TestCase):
         self.assertEqual(self.loads, [b])
         with open(lib.ST_LOADED) as f:
             self.assertEqual(f.read().strip(), lib.file_digest(b))
+
+
+class TinStats(unittest.TestCase):
+    """ the CAKE page's reading of net.inet.ip.dummynet.cake.stats: the tin lines, and no others """
+    TINS = ('sched 2 inst 0 diffserv 1 tin 0 rate 1000 pkts 10 drops 1\n'
+            'sched 2 inst 0 diffserv 1 tin 1 rate 1000 pkts 20 drops 2\n'
+            'sched 2 inst 0 diffserv 1 tin 2 rate 1000 pkts 30 drops 3\n')
+    COUNTS = 'pkts 5 bytes 500 drops 0 marks 0 shared 0\n'
+
+    def stats(self, out):
+        saved = status.sysctl
+        status.sysctl = lambda name: out
+        try:
+            return status.tin_stats()
+        finally:
+            status.sysctl = saved
+
+    def test_tins(self):
+        stats = self.stats(self.TINS)
+        self.assertEqual(list(stats), ['2'])
+        self.assertEqual([(tin['name'], tin['pkts']) for tin in stats['2'][0]],
+                         [('Bulk', 20), ('Best Effort', 10), ('Voice', 30)])
+
+    def test_unreadable(self):
+        self.assertIsNone(self.stats(None))
+        self.assertEqual(self.stats(''), {})
+
+    def test_host_lines_skipped(self):
+        hosts = ''.join('host %s fmt 1 sched 2 inst 0 tin 0 slot %s dir src gen 1 %s' % (addr, slot, self.COUNTS)
+                        for addr, slot in (('192.0.2.1', '3'), ('2001:db8::1', '4'), ('-', '5'), ('retired', '-')))
+        self.assertEqual(self.stats(self.TINS + hosts), self.stats(self.TINS))
+
+    def test_numeric_line_without_a_tin_key_skipped(self):
+        for key in ('sched', 'inst', 'diffserv', 'tin'):
+            keys = [k for k in ('sched', 'inst', 'diffserv', 'tin') if k != key]
+            line = ' '.join('%s 0' % k for k in keys) + ' ' + self.COUNTS
+            for out in (line + self.TINS, self.TINS + line):
+                with self.subTest(missing=key, first=out.startswith(line)):
+                    self.assertEqual(self.stats(out), self.stats(self.TINS))
 
 
 if __name__ == '__main__':
