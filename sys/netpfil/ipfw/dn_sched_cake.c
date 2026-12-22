@@ -237,6 +237,8 @@ cake_defaults = {5000, 100000, CAKE_ECN_ENABLED, CAKE_DIFFSERV_DIFFSERV3,
 #endif
 static u_int cake_host_stats = CAKE_HOST_STATS_DEFAULT;
 static u_int cake_host_stats_gen;
+/* arrays of them that could not be allocated (cumulative) */
+static u_int cake_host_stats_failures;
 #define	CAKE_HS_SRC	0
 #define	CAKE_HS_DST	1
 
@@ -456,6 +458,9 @@ SYSCTL_PROC(_net_inet_ip_dummynet_cake, OID_AUTO, host_stats,
     NULL, 0, cake_sysctl_host_stats_handler, "IU",
     "CAKE per-host counters in the stats (1 on; dual-* and triple-isolate "
     "modes, 64 bytes per host slot and isolated direction)");
+SYSCTL_UINT(_net_inet_ip_dummynet_cake, OID_AUTO, host_stats_failures,
+	CTLFLAG_RD, &cake_host_stats_failures, 0,
+	"Failed allocations of CAKE per-host counters (cumulative)");
 #endif
 #endif /* !CAKE_UPSTREAM */
 
@@ -2219,7 +2224,8 @@ cake_host_stats_free(struct cake_si *si)
  * Allocate or free an instance's per-host counters after host_stats
  * changed, or for new tables: a slot and a retired entry per tin for each
  * direction its isolation mode keeps hosts for. If memory is short it
- * goes without them until host_stats changes again or tables are rebuilt.
+ * goes without them until host_stats changes again or tables are rebuilt,
+ * and host_stats_failures counts it, once per direction.
  */
 static void
 cake_host_stats_sync(struct cake_si *si)
@@ -2232,12 +2238,18 @@ cake_host_stats_sync(struct cake_si *si)
 		cake_host_stats_free(si);
 		return;
 	}
-	if (cake_dsrc(si->flow_mode) && si->hstats[CAKE_HS_SRC] == NULL)
+	if (cake_dsrc(si->flow_mode) && si->hstats[CAKE_HS_SRC] == NULL) {
 		si->hstats[CAKE_HS_SRC] = cake_alloc(n,
 		    sizeof(struct cake_host_stats));
-	if (cake_ddst(si->flow_mode) && si->hstats[CAKE_HS_DST] == NULL)
+		if (si->hstats[CAKE_HS_SRC] == NULL)
+			atomic_add_int(&cake_host_stats_failures, 1);
+	}
+	if (cake_ddst(si->flow_mode) && si->hstats[CAKE_HS_DST] == NULL) {
 		si->hstats[CAKE_HS_DST] = cake_alloc(n,
 		    sizeof(struct cake_host_stats));
+		if (si->hstats[CAKE_HS_DST] == NULL)
+			atomic_add_int(&cake_host_stats_failures, 1);
+	}
 }
 
 /*

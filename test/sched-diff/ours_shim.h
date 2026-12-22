@@ -37,6 +37,7 @@ static inline uint32_t be32dec(const void *p)
 /* the per-host counters' sysctl generation (atomic(9)) */
 #define atomic_load_int(p)	__atomic_load_n((p), __ATOMIC_RELAXED)
 #define atomic_load_acq_int(p)	__atomic_load_n((p), __ATOMIC_ACQUIRE)
+#define atomic_add_int(p, v)	((void)__atomic_fetch_add((p), (v), __ATOMIC_RELAXED))
 #define __inline	inline
 #define D(fmt, ...)	fprintf(stderr, "%s: " fmt "\n", __func__, ##__VA_ARGS__)
 #define SEQ_LT(a, b)	((int32_t)((a) - (b)) < 0)

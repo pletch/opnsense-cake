@@ -22,13 +22,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # the plugin build also checks that the per-host counters (turned on
       # and off at random) add up to their tins; a run that never checked
-      # a sum fails too
+      # a sum fails too, and so does one where no allocation of them failed
       - name: fuzz.sh, 3 seeds of a million packets, per-host counter sums
         shell: bash
         run: |
           for seed in 1 2 3; do
             test/fuzz.sh 1000000 $seed | tee "$RUNNER_TEMP/fuzz-$seed.out"
             grep -Eq '^  per-host counter sums checked [1-9][0-9]* times$' "$RUNNER_TEMP/fuzz-$seed.out"
+            grep -Eq '^  per-host counters missing for want of memory [1-9][0-9]* times' "$RUNNER_TEMP/fuzz-$seed.out"
           done
       - name: fuzz.sh, the build proposed to FreeBSD
         run: CAKE_VARIANT=upstream test/fuzz.sh 1000000 1

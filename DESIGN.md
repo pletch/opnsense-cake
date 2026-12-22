@@ -362,7 +362,10 @@ tests and their results are in [VERIFICATION.md](VERIFICATION.md).
   its next packet after the sysctl changes; off, the cost is a few NULL
   tests and one integer compare per packet. The sysctl runs without Giant:
   it stores the value, then bumps a generation with release semantics, and
-  an instance reads the generation (acquire) before the value. A slot's
+  an instance reads the generation (acquire) before the value. If an array
+  cannot be allocated, that direction has no counters until the sysctl
+  changes or the tables are rebuilt; the read-only `host_stats_failures`
+  next to it counts these. A slot's
   counters are its current host's: they start again, with the address
   recorded, when another host takes the slot over (gen counts them), and the
   old ones are added to the tin's `retired` entry; new tables with the same

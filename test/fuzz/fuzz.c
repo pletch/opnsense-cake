@@ -143,7 +143,9 @@ configure(void)
 static struct cake_host_stats *hs_seen[2];
 static uint32_t hs_tins;
 static uint64_t hs_base[2][CAKE_MAX_TINS][4], tin_pre[CAKE_MAX_TINS][4];
-static unsigned long host_checks;
+static unsigned long host_checks, host_missing;
+static int hs_missing[2];
+static u_int hs_failures;
 static unsigned long l2_nonip_checks;
 
 /*
@@ -187,6 +189,32 @@ tin_counts(uint64_t c[CAKE_MAX_TINS][4])
 	}
 }
 
+/*
+ * A direction whose counters are wanted but have no array since the last
+ * look: the allocation failed, and host_stats_failures must have counted it.
+ */
+static void
+host_missing_check(void)
+{
+	u_int newly = 0;
+	int d, missing;
+
+	for (d = 0; d < 2; d++) {
+		missing = cake_host_stats != 0 &&
+		    si->hstats_gen == cake_host_stats_gen &&
+		    (d == CAKE_HS_SRC ? cake_dsrc(si->flow_mode) :
+		    cake_ddst(si->flow_mode)) && si->hstats[d] == NULL;
+		if (missing && !hs_missing[d])
+			newly++;
+		hs_missing[d] = missing;
+	}
+	host_missing += newly;
+	/* once per direction; a retry that fails again adds to it */
+	if (cake_host_stats_failures - hs_failures < newly)
+		fuzz_fail("failed host counters not counted");
+	hs_failures = cake_host_stats_failures;
+}
+
 /* after an enqueue or a serve: a direction's array new since the last? */
 static void
 host_rebase(void)
@@ -202,6 +230,7 @@ host_rebase(void)
 			hs_seen[d] = si->hstats[d];
 		}
 	hs_tins = si->tin_cnt;
+	host_missing_check();
 }
 
 static void
@@ -292,6 +321,7 @@ round_run(int npkts)
 
 #ifndef CAKE_UPSTREAM
 	hs_seen[0] = hs_seen[1] = NULL;
+	hs_missing[0] = hs_missing[1] = 0;
 	hs_tins = si->tin_cnt;
 	tin_counts(tin_pre);
 	host_rebase();		/* new_tables() may have allocated them */
@@ -321,8 +351,12 @@ round_run(int npkts)
 #endif
 		}
 		if (rnd(5000) == 0) {	/* reconfigure, maybe without memory */
+			/*
+			 * the first three are the tables', the next two the
+			 * per-host counters', reached only if those succeed
+			 */
 			if (rnd(2))
-				cake_fail_alloc = rnd(8);
+				cake_fail_alloc = rnd(2) ? rnd(8) : rnd(4) << 3;
 			configure();
 		}
 	}
@@ -583,6 +617,9 @@ main(int argc, char **argv)
 	    cake_check_errors);
 #ifndef CAKE_UPSTREAM
 	printf("  per-host counter sums checked %lu times\n", host_checks);
+	printf("  per-host counters missing for want of memory %lu times, "
+	    "%u failed allocations counted\n", host_missing,
+	    cake_host_stats_failures);
 	printf("  non-IP layer-2 frames checked for no host address %lu times\n",
 	    l2_nonip_checks);
 #endif
