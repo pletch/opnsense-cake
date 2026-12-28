@@ -112,7 +112,8 @@ vnet)
 		(while [ "$(date +%s)" -lt $end ]; do
 			if [ $j = host ]; then sysctl -n $SYSCTL.stats
 			else jexec $j sysctl -n $SYSCTL.stats; fi
-		done | cut -d" " -f2 | sort -u >/tmp/vnet-$j.txt) &
+		done | sed -n 's/^sched \([0-9]*\) .*/\1/p' |	# not the host lines
+		    sort -u >/tmp/vnet-$j.txt) &
 	done
 	i=0
 	while [ "$(date +%s)" -lt $end ]; do

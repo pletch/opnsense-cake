@@ -168,6 +168,9 @@ echo "== expiry"
 # dummynet expires an instance as soon as nothing is queued; CAKE keeps the
 # scheduler's state and the next instance adopts it. A 10 Hz ping makes
 # nearly every packet do both.
+# dummynet_st's expiry sweep pauses while its idle tick is parked: keep it running
+park=$(opn 'sysctl -n net.inet.ip.dummynet.tick_park 2>/dev/null')
+[ -n "$park" ] && opn 'sysctl -q net.inet.ip.dummynet.tick_park=0' >/dev/null
 opn '/root/work/lul-sched.sh fifo >/dev/null' >/dev/null
 m0=$(stat dnmem)
 opn '/root/work/lul-sched.sh cake >/dev/null' >/dev/null
@@ -182,6 +185,7 @@ kept=$(opn 'sysctl -n net.inet.ip.dummynet.cake.stats | grep -c " tin 0 "')
 opn '/root/work/lul-sched.sh fifo >/dev/null' >/dev/null
 m1=$(stat dnmem)
 opn '/root/work/lul-sched.sh cake >/dev/null' >/dev/null
+[ -n "$park" ] && opn "sysctl -q net.inet.ip.dummynet.tick_park=$park" >/dev/null
 ad=$(( ${a1:-0} - ${a0:-0} ))
 consistent && [ "$ad" -ge 100 ] && [ "$m1" = "$m0" ] && [ "$r" = "0% packet loss" ] &&
     ok=1 || ok=0
