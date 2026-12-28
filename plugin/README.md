@@ -141,6 +141,10 @@ in a VM*.
   `dummynet.ko` otherwise; `sysctl net.inet.ip.dummynet.release_us` gives
   its interval, and `release_wakeups`, `release_late_us` and
   `release_late_max` next to it how its releases between ticks run.
+  `release_late_max` keeps the worst case, and can show some tens to a few
+  hundred ms after a reload of a very large alias (hundreds of thousands
+  of entries, such as GeoIP): pf holds up all traffic while it replaces
+  the table, with or without CAKE.
   From dummynet-st 1.0.19, `tick_parks` and `tick_wakes` count how often
   its tick stopped while idle and started again (`tick_park`, 1 by
   default; 0 ticks always, as the stock dummynet does).
