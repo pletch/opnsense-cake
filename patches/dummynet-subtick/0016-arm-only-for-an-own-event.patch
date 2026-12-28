@@ -1,0 +1,57 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: pletch <17855860+pletch@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 02:00:00 -0500
+Subject: [PATCH] dummynet_st: a packet arms a wakeup only for an event it left
+
+The sixteenth of the sub-tick release series (opnsense-cake SUBTICK.md).
+
+dn_io_locked() armed dn_fine for the first event in the heap after every
+packet that found its pipe idle, whether or not the packet left an event.
+Since patch 0015 a packet that empties its pipe leaves none, and the pipe
+is idle again as soon as it has paid, so there are many more of these
+(each ACK of a download, say). When the other pipe's event is overdue, its
+wakeup fired but not served yet, dn_fine was armed in the past and fired
+again at once, for nothing.
+
+Now a packet arms dn_fine only if it left an event in the heap. Whoever
+inserts an event arms dn_fine for it, and dummynet_fine_task() and
+dummynet_task() do for those they leave, so none depends on a later packet.
+---
+diff --git a/sys/netpfil/ipfw/ip_dn_io.c b/sys/netpfil/ipfw/ip_dn_io.c
+index 12c2791..791f164 100644
+--- a/sys/netpfil/ipfw/ip_dn_io.c
++++ b/sys/netpfil/ipfw/ip_dn_io.c
+@@ -939,6 +939,7 @@ dn_io_locked(struct mbuf **m0, int fs_id, int dir, struct ipfw_flow_id *f_id,
+ 	struct dn_sch_inst *si;
+ 	struct dn_queue *q = NULL;	/* default */
+ 	uint64_t now;
++	int events;
+ 
+ 	DN_BH_LOCK_ASSERT();
+ 	dn_tick_sync();
+@@ -995,6 +996,7 @@ dn_io_locked(struct mbuf **m0, int fs_id, int dir, struct ipfw_flow_id *f_id,
+ 	    }
+ 	}
+ 	/* pass through scheduler and delay line */
++	events = V_dn_cfg.evheap.elements;
+ 	n = serve_sched(NULL, si, now);
+ 	/*
+ 	 * Releases between ticks: dn_fine serves this event, and wakes the
+@@ -1002,11 +1004,14 @@ dn_io_locked(struct mbuf **m0, int fs_id, int dir, struct ipfw_flow_id *f_id,
+ 	 * idle pipe, which puts its instance in the heap until it has paid
+ 	 * for it, does not wake a parked tick. At the tick, the tick is the
+ 	 * release.
++	 * Only for an event of this packet's: dn_fine is armed for the others
++	 * already, or has fired for one that dummynet_fine_task() has yet to
++	 * serve. That one is overdue, so armed again it would fire at once.
+ 	 */
+-	if (dn_release() < tick)
+-		dn_arm_top();
+-	else
++	if (dn_release() >= tick)
+ 		dn_arm_top_wake();
++	else if (V_dn_cfg.evheap.elements > events)
++		dn_arm_top();
+ 
+ 	/* optimization -- pass it back to ipfw for immediate send */
+ 	/* XXX Don't call dummynet_send() if scheduler return the packet

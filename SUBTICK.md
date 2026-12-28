@@ -55,7 +55,8 @@ It is beta: tested on the bench and one live firewall.
 8. **No wakeups with nothing to release** (added 2026-11-30, patches
    0014 and 0015). The tick parks while no vnet has an event in its heap
    or a staged packet, and a pipe whose only debt is the packet that just
-   left notes when it will have paid rather than queuing an event. See
+   left notes when it will have paid rather than queuing an event. A
+   packet arms `dn_fine` only for an event it left itself (0016). See
    *Parking the idle tick* under Results.
 
 ## Packaging
@@ -1664,6 +1665,47 @@ datagrams; FIFO ignores a queue's RED settings) showed no difference
 with or without the fix at any of the parameters tried: after the
 overload RED's average was below or barely above `min_th`, where a
 stuck average changes little, so the clock test stands in for it.
+
+**Patch 0016: a packet arms a wakeup only for an event it left.** A user
+of 1.5.19 saw `release_catchups` rise from 226 thousand to 522 thousand a
+day (issue #11). The bench has it with 0015: `dn_io_locked()` armed
+`dn_fine` for the first event in the heap after every packet that found
+its pipe idle, and with 0015 a pipe is idle again as soon as its last
+packet is paid for, not at the next slot, so a download's ACKs did this
+one by one. When the first event was the other pipe's and overdue, its
+wakeup fired but not served yet, `dn_fine` was armed in the past and
+fired again at once. Now only a packet that left an event in the heap
+arms `dn_fine`. Whoever inserts an event arms for it, and the tasks do
+for those they leave.
+
+2026-12-28, VM 210 on OPNsense 27.1.b's kernel, pipes at 900 Mbit/s,
+`release_us` 250, 0.2 s downloads with 0.3 s gaps, 28 samples of 1.4 s of
+each setting in random order in one boot (`release_arm_skip` was a switch
+for this test only):
+
+| | later than `release_us` | of wakeups | ping p50 / p99 |
+|---|---|---|---|
+| `release_idle_debt` 0 | 179 | 59,090 | 0.51 / 1.21 ms |
+| 0015 | 360 | 60,928 | 0.47 / 1.19 ms |
+| 0015 + 0016 | 150 | 61,970 | 0.47 / 1.18 ms |
+
+0015 against 0015 + 0016: p = 0.0003 (permutation test). The module as
+built from the series: 92 with `release_idle_debt` 1, 114 with 0 (18
+samples each). Under steady load there are few with any of them.
+`subtick-park.sh` (CAKE and FQ-CoDel; idle 14-16 timer interrupts/s) and
+`subtick-stress.sh` pass. `robustness.sh` passes but for `expiry`, which
+needs `tick_park` 0 (the sweep pauses while the tick is parked), and
+`features.sh` but for `ingress-recovery` (half the ticks late in its
+flood) and the known starved tins of diffserv8 and precedence; both
+failures are the same without 0016. The late ticks come with the
+`CAKE_DEBUG` build these suites use, whose `cake_check()` runs under
+dummynet's lock: in the same flood 39-58% with it, 0-0.6% without.
+
+The same report has a release 313 ms late, which 0016 does not address.
+A likely cause, not confirmed there: pf holds its rules lock while it
+replaces a table, and the released packets wait for it as all others do.
+On the bench, filling a table with a million entries gave a release 327
+ms late, and pings stalled as long with ipfw off.
 
 **Not tested:** RED's drop decisions across a park (see above; the
 clock they read is tested);
