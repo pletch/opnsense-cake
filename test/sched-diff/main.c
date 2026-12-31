@@ -20,6 +20,8 @@
  * Stage 1: no overhead compensation, ACK filter, ingress mode or
  * overflow (the offered load stays below the buffer limits).
  */
+#include <sys/wait.h>
+#include <unistd.h>
 #include <inttypes.h>
 #include <math.h>
 #include <stdio.h>
@@ -52,8 +54,10 @@ trace_hash(uint32_t src, uint32_t dst, uint32_t ports, uint8_t proto)
 }
 
 static uint64_t rng_linux, rng_ours, rng_gen;
-uint32_t trace_random_linux(void) { return ((uint32_t)mix(&rng_linux)); }
-uint32_t trace_random_ours(void) { return ((uint32_t)mix(&rng_ours)); }
+/* drawn once for every deficit refill, so they count those too (hosts mode) */
+static uint64_t draws_linux, draws_ours;
+uint32_t trace_random_linux(void) { draws_linux++; return ((uint32_t)mix(&rng_linux)); }
+uint32_t trace_random_ours(void) { draws_ours++; return ((uint32_t)mix(&rng_ours)); }
 
 #define MAXDROPS	100000
 static uint32_t drops_linux[MAXDROPS], drops_ours[MAXDROPS];
@@ -986,6 +990,194 @@ release_run(const char *scen, int secs, int slot_us)
 }
 
 /*
+ * hosts: the work of one dequeue, and the hosts' shares, when a host keeps
+ * many flows backlogged. Host A has nflows greedy flows and host B a few
+ * or none, each host offering more than half of the link; for the last
+ * quarter of the run A's flows stop, all but one, and their queues run
+ * empty. A refill is a quantum over the host's bulk flows, so sch_cake can
+ * go round all of A's flows about as many times as there are flows before
+ * one may send: with packets of one size, whose flows run out of deficit
+ * together, and no other host, whose flows would send in every round.
+ * dn_sched_cake is asked for a packet whenever sch_cake
+ * sends one. Fails if a dequeue makes more than HOSTS_REFILLS refills, if
+ * a host's share of the bytes before the stop is more than HOSTS_SHARE of
+ * the link from sch_cake's, or if either sends nothing while the other does.
+ */
+#define HOSTS_REFILLS	8192
+#define HOSTS_SHARE	0.01
+
+static int
+hosts_run(int secs, int rate_mbit, int nflows, int bflows, int diffserv,
+    int len_lo, int len_hi)
+{
+	struct sd_config c;
+	struct gen_flow *fl;
+	struct trace_pkt *lp, *op, *p;
+	size_t npkts = 0, cap;
+	uint64_t end = (uint64_t)secs * 1000000000ULL, stop = end / 4 * 3;
+	uint64_t warm = end / 8, d, max[2] = { 0, 0 }, sum[2] = { 0, 0 };
+	uint64_t bytes[2][2] = { { 0, 0 }, { 0, 0 } }, sent = 0, starved = 0;
+	uint32_t id = 0;
+	double share[2];
+	int i, t, bad, n = nflows + bflows;
+
+	rng_gen = 1;
+	rng_linux = rng_ours = 1 ^ 0xabcdef;
+	ndrops_linux = ndrops_ours = 0;
+	memset(&c, 0, sizeof(c));
+	c.diffserv = diffserv;
+	c.flow_mode = 7;
+	c.rate = (uint64_t)rate_mbit * 1000000;
+	/* three packets a flow at the start, then 0.8 of the rate a host
+	 * (1.2 for one alone) */
+	cap = (size_t)n * 3 + (size_t)(c.rate / 8 / len_lo * 2 * secs) + 1000;
+	fl = calloc(n, sizeof(*fl));
+	lp = calloc(cap, sizeof(*lp));
+	op = calloc(cap, sizeof(*op));
+	for (i = 0; i < n; i++) {
+		struct gen_flow *f = &fl[i];
+		int b = i >= nflows;
+
+		f->proto.flow = 1000 + i;
+		f->proto.src = 1 + b;
+		f->proto.dst = 101 + b;
+		f->window = 65535;
+		f->kind = FLOW_DATA;
+		f->len_lo = (uint16_t)len_lo;
+		f->len_hi = (uint16_t)len_hi;
+		f->gap_ns = (len_lo + len_hi) / 2 * 8ULL * 1000000000 * (b ? bflows : nflows) /
+		    (c.rate * (bflows ? 8 : 12) / 10);
+	}
+	trace_now_ns = 1000000;
+	linux_impl.init(&c);
+	ours_impl.init(&c);
+	for (; trace_now_ns < end; trace_now_ns = next_event(fl, n, 1)) {
+		for (i = 0; i < n; i++) {
+			struct gen_flow *f = &fl[i];
+			int burst = f->next_ns == 0 ? 3 : 1;
+
+			if (i > 0 && i < nflows && trace_now_ns >= stop)
+				f->next_ns = UINT64_MAX;
+			if (f->next_ns > trace_now_ns)
+				continue;
+			while (burst-- > 0 && npkts < cap) {
+				p = &lp[npkts];
+				*p = f->proto;
+				p->id = ++id;
+				build(p, f);
+				op[npkts] = *p;
+				linux_impl.enqueue(p);
+				ours_impl.enqueue(&op[npkts++]);
+			}
+			f->next_ns = trace_now_ns + f->gap_ns / 2 +
+			    range(0, f->gap_ns);
+		}
+		for (;;) {
+			d = draws_linux;
+			p = linux_impl.dequeue(&t);
+			d = draws_linux - d;
+			sum[0] += d;
+			if (d > max[0])
+				max[0] = d;
+			if (p == NULL)
+				break;
+			sent++;
+			if (trace_now_ns >= warm && trace_now_ns < stop)
+				bytes[0][p->src - 1] += p->len;
+			d = draws_ours;
+			p = ours_impl.dequeue(&t);
+			d = draws_ours - d;
+			sum[1] += d;
+			if (d > max[1])
+				max[1] = d;
+			if (p == NULL) {
+				/* its queue may be shorter by a drop or two */
+				if (ours_impl.qlen() != 0)
+					starved++;
+				continue;
+			}
+			if (trace_now_ns >= warm && trace_now_ns < stop)
+				bytes[1][p->src - 1] += p->len;
+		}
+	}
+	for (i = 0; i < 2; i++)
+		share[i] = (double)bytes[i][0] / (bytes[i][0] + bytes[i][1]);
+	bad = max[1] > HOSTS_REFILLS || starved != 0 ||
+	    fabs(share[1] - share[0]) > HOSTS_SHARE;
+	printf("hosts %4d Mbit/s, %4d flows against %d, %s, %d-%d bytes: refills a packet"
+	    " %.0f, at most %" PRIu64 " (sch_cake %.0f, %" PRIu64 "); the"
+	    " many-flow host's share %.2f%% (%.2f%%)%s%s\n", rate_mbit, nflows,
+	    bflows, diffserv ? "diffserv3" : "besteffort",
+	    len_lo, len_hi, (double)sum[1] / sent, max[1], (double)sum[0] / sent, max[0],
+	    share[1] * 100, share[0] * 100,
+	    starved ? "; nothing sent with packets queued" : "",
+	    bad ? "  FAIL" : "");
+	free(fl);
+	free(lp);
+	free(op);
+	return (bad);
+}
+
+static int
+hosts(int secs)
+{
+	static const struct { int rate, nflows, bflows, diffserv, lo, hi; } sc[] = {
+		{ 10, 1000, 0, 0, 1500, 1500 }, { 100, 1000, 0, 0, 1500, 1500 },
+		{ 100, 1000, 0, 1, 1500, 1500 }, { 1000, 1000, 0, 0, 1500, 1500 },
+		{ 100, 500, 0, 0, 1500, 1500 }, { 100, 1000, 0, 0, 1000, 1514 },
+		{ 10, 1000, 1, 0, 1500, 1500 }, { 100, 1000, 1, 0, 1500, 1500 },
+		{ 100, 1000, 1, 0, 1000, 1514 }, { 100, 1000, 8, 0, 1000, 1514 },
+		{ 100, 500, 1, 1, 1500, 1500 }, { 1000, 1000, 1, 0, 1000, 1514 },
+		{ 100, 30, 1, 0, 1000, 1514 },
+		/* many flows on both hosts: the skipped rounds must keep
+		 * the ratio of the hosts' refills */
+		{ 100, 900, 100, 0, 1500, 1500 }, { 100, 700, 300, 0, 1500, 1500 },
+		{ 10, 900, 100, 0, 1500, 1500 }, { 1000, 900, 100, 0, 1500, 1500 },
+		{ 100, 900, 100, 1, 1000, 1514 },
+	};
+	const size_t nsc = sizeof(sc) / sizeof(sc[0]);
+	size_t i, running = 0;
+	int bad = 0, st;
+
+	/* independent runs: four at a time, each in its own process */
+	fflush(stdout);
+	for (i = 0; i < nsc || running > 0; ) {
+		if (i < nsc && running < 4) {
+			pid_t pid = fork();
+
+			if (pid < 0) {
+				perror("fork");
+				exit(2);
+			}
+			if (pid == 0) {
+				st = hosts_run(secs, sc[i].rate, sc[i].nflows,
+				    sc[i].bflows, sc[i].diffserv, sc[i].lo,
+				    sc[i].hi);
+#ifdef CAKE_DEBUG
+				if (ours_check_errors() != 0) {
+					printf("dn_sched_cake consistency errors:"
+					    " %u\n", ours_check_errors());
+					st = 1;
+				}
+#endif
+				exit(st);
+			}
+			i++;
+			running++;
+			continue;
+		}
+		if (wait(&st) < 0) {
+			perror("wait");
+			exit(2);
+		}
+		running--;
+		bad += st != 0;
+	}
+	printf("hosts: %zu runs, %d failed\n", nsc, bad);
+	return (bad != 0);
+}
+
+/*
  * Ingress mode is compared but not required to match: a drop charges
  * sch_cake's own shaper, which it checks again when DRR finds an empty
  * flow, so a dequeue can end after a drop without sending; dn_sched_cake
@@ -1033,6 +1225,8 @@ main(int argc, char **argv)
 			release_run(scen, secs, atoi(argv[r]));
 		return (0);
 	}
+	if (argc > 1 && strcmp(argv[1], "hosts") == 0)
+		return (hosts(argc > 2 ? atoi(argv[2]) : 4));
 	if (argc > 1 && strcmp(argv[1], "pace") == 0) {
 		secs = argc > 2 ? atoi(argv[2]) : 10;
 		if (argc <= 3)

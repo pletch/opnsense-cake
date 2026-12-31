@@ -1718,14 +1718,12 @@ cake_host_claims(struct cake_si *si, struct cake_flow *f, struct mbuf *m,
 #endif /* !CAKE_UPSTREAM */
 
 /*
- * A flow's deficit refill: its tin's quantum shared between the bulk
- * flows of its busiest host, as cake_get_flow_quantum(): 65535 / load in
- * 16 bits, plus a random 16-bit dither so that the average refill is
- * exact. Under a heavy host load it can round down to 0; the flow then
- * waits for its next turn.
+ * A flow's average deficit refill, in 1/65536 bytes: its tin's quantum
+ * shared between the bulk flows of its busiest host, with the 65535 / load
+ * of cake_get_flow_quantum(). Never 0: load is at most CAKE_QUEUES.
  */
-static uint32_t
-cake_flow_quantum(struct cake_si *si, struct cake_flow *f)
+static __inline uint32_t
+cake_flow_refill(struct cake_si *si, struct cake_flow *f)
 {
 	struct cake_host *hosts = &si->hosts[f->tin * si->flows_cnt];
 	uint32_t load = 1;
@@ -1734,8 +1732,71 @@ cake_flow_quantum(struct cake_si *si, struct cake_flow *f)
 		load = MAX(load, hosts[f->srchost].srchost_bulk);
 	if (cake_ddst(si->flow_mode))
 		load = MAX(load, hosts[f->dsthost].dsthost_bulk);
-	return ((si->tins[f->tin].flow_quantum * (65535 / load) +
-	    (cake_random() & 0xffff)) >> 16);
+	return (si->tins[f->tin].flow_quantum * (65535 / load));
+}
+
+/*
+ * A flow's deficit refill, as cake_get_flow_quantum(): the average with a
+ * random 16-bit dither, so that the rounding evens out. Under a heavy host
+ * load it can round down to 0; the flow then waits for its next turn.
+ */
+static uint32_t
+cake_flow_quantum(struct cake_si *si, struct cake_flow *f)
+{
+	return ((cake_flow_refill(si, f) + (cake_random() & 0xffff)) >> 16);
+}
+
+/*
+ * A host with a thousand bulk flows gets each of them a byte or two a
+ * round, so where sch_cake goes round them until one may send, a dequeue
+ * could take millions of refills, with dummynet's lock held. After
+ * CAKE_REFILLS of them (four rounds of a full table) make the remaining
+ * rounds at once: as many as the first flow with packets needs to have
+ * deficit again. The order of the flows and the ratio of their refills
+ * stay as they were. An empty flow would have left the rotation at its
+ * first turn with deficit, so it gets no more than one refill beyond 0.
+ * Without packets in the tin, all its flows are let out. Return the
+ * number of flows, at most CAKE_QUEUES.
+ */
+#define CAKE_REFILLS	(4 * CAKE_QUEUES)
+
+static uint32_t
+cake_skip_rounds(struct cake_si *si, struct cake_tin *tin)
+{
+	struct cake_flow *f;
+	uint64_t need, refill, rounds = UINT64_MAX;
+	int64_t deficit;
+	uint32_t n = 0;
+
+	TAILQ_FOREACH(f, &tin->oldflows, flowchain) {
+		n++;
+		if (f->mq.head == NULL)
+			continue;
+		if (f->deficit > 0) {
+			rounds = 0;
+			continue;
+		}
+		refill = cake_flow_refill(si, f);
+		need = (uint64_t)(1 - (int64_t)f->deficit) << 16;
+		rounds = MIN(rounds, howmany(need, refill));
+	}
+	if (rounds == 0)
+		return (n);
+
+	TAILQ_FOREACH(f, &tin->oldflows, flowchain) {
+		if (rounds == UINT64_MAX) {
+			f->deficit = MAX(f->deficit, 1);
+			continue;
+		}
+		refill = cake_flow_refill(si, f);
+		deficit = f->deficit + (int64_t)((rounds * refill +
+		    (cake_random() & 0xffff)) >> 16);
+		if (f->mq.head == NULL)
+			deficit = MIN(deficit, MAX(f->deficit,
+			    MAX((int64_t)(refill >> 16), 1)));
+		f->deficit = (int32_t)deficit;
+	}
+	return (n);
 }
 
 /*
@@ -2597,9 +2658,10 @@ cake_dequeue(struct dn_sch_inst *_si)
 	struct cake_tin *tin;
 	struct cake_flow *f;
 	struct cake_flow_list *list;
+	struct cake_tin *refill_tin = NULL;
 	struct mbuf *m;
 	uint64_t now_ns, link_ns = 0;
-	uint32_t len;
+	uint32_t len, refills = 0;
 	int wrapped = 0, empty = 1;
 	int first_flow = 1;
 #ifndef CAKE_UPSTREAM
@@ -2710,6 +2772,13 @@ retry:
 			f->deficit += cake_flow_quantum(si, f);
 			TAILQ_REMOVE(list, f, flowchain);
 			TAILQ_INSERT_TAIL(&tin->oldflows, f, flowchain);
+			if (tin != refill_tin) {
+				refill_tin = tin;
+				refills = 0;
+			}
+			/* and not again before each flow had its turn */
+			if (++refills >= CAKE_REFILLS)
+				refills -= cake_skip_rounds(si, tin);
 			continue;
 		}
 
@@ -2837,6 +2906,7 @@ cake_tin_quantum(uint32_t diffserv, uint32_t t, uint32_t share)
 			q = q * 7 >> 3;
 		return (MAX(q, 1));
 	}
+}
 
 /*
  * Set a tin's rate share, WDRR quantum and COBALT parameters, at creation
@@ -2854,8 +2924,6 @@ cake_tin_quantum(uint32_t diffserv, uint32_t t, uint32_t share)
  * the batching delay alone looks like a standing queue to COBALT.
 #endif
  */
-}
-
 static void
 cake_tin_params(struct cake_si *si, uint32_t t, struct dn_sch_cake_parms *cfg,
 	uint32_t bw)

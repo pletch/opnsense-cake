@@ -21,6 +21,9 @@ conditionals. `resolve.sh` resolves them:
 | parameters (`par[]`) | ten slots, three of them packed | ten slots, one value each |
 | sysctl node | always | only with `CAKE_DEBUG` (`check_errors`, `link_clock`, ...) |
 
+Both make the DRR rounds that a host with very many bulk flows needs at
+once after 4096 refills in a dequeue; `sch_cake` goes round them one by one.
+
 ## Files
 
 - `resolve.sh plugin|upstream|freebsd DIR`: the two files with the

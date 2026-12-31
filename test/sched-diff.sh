@@ -8,6 +8,7 @@
 # PKT_SCHED point to copies.
 #
 #   test/sched-diff.sh [runs [seconds [seed]]]
+#   test/sched-diff.sh hosts [seconds]
 #   test/sched-diff.sh pace [seconds [hz ...]]
 #   test/sched-diff.sh release [bulkvoice|fast [seconds [slot_us ...]]]
 #

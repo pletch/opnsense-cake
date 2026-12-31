@@ -62,7 +62,9 @@ tests and their results are in [VERIFICATION.md](VERIFICATION.md).
   require, as `cake_get_flow_quantum()` computes it: 65535 / load in 16
   bits plus a random 16-bit dither, so that the average is exact. Under a
   heavy host load that can round down to 0, and the flow waits for its
-  next turn. A tin's quantum is its rate in bytes per second over 4096,
+  next turn. After 4096 refills in one dequeue (four rounds of a full
+  table) the rounds still needed are made at once, where sch_cake goes on
+  round by round, millions of times at worst. A tin's quantum is its rate in bytes per second over 4096,
   between 300 and the configured quantum (sch_cake's is fixed at 1514), as
   `cake_set_rate()` sets it. (From 1.4; before, every tin used the
   configured quantum, dithered only with several bulk flows per host and

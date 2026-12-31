@@ -189,6 +189,18 @@ scripts are in [`test/`](test/); the design they test is in
   million packets and 1,006,675 drops, identical outside ingress mode.
   It fails within a few packets with the link clock's step 10% short or
   without its restart after an idle link.
+- The work of one dequeue (`test/sched-diff.sh hosts`): a host with about
+  a thousand bulk flows gives each a byte or two of deficit a round, so
+  sch_cake, and dn_sched_cake up to 1.5.20, could go round them up to 2.26
+  million times for one packet (1000 flows of 1500-byte packets at 10
+  Mbit/s, no other host busy; 367,201 at 100 Mbit/s and 1 Gbit/s), with
+  dummynet's lock held. After 4096 refills in a dequeue dn_sched_cake now
+  makes the remaining rounds at once: at most 5,854 refills in the 18
+  scenarios. With many flows on two hosts, where rounds are skipped too,
+  each host's share of the link stays within 0.5% of the link of
+  sch_cake's. The lockstep and link clock comparisons, up to 48 flows,
+  never get that far and match as before. Userland only: not yet timed on
+  a kernel.
 - COBALT against sch_cake (`test/cobalt-diff.sh`, sch_cake at
   `torvalds/linux` 700b4c6c70d6): both implementations are extracted from
   their sources, built side by side and driven with the same random
