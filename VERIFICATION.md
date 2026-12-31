@@ -208,6 +208,10 @@ scripts are in [`test/`](test/); the design they test is in
   34.5 and 54.2 ms before, 0.3 and 0.3 ms after; TCP at 100 Mbit/s 10.2
   and 6.4 ms before, 0.8 and 2.3 ms after, with 0.33% and 0.55% of the
   releases late before and 0.01% after.
+  The fork with this change, on the 26.7.11 kernel: robustness and stress
+  (debug build), park and features (release build) pass; the same load's
+  latest release was 2.2 ms. On the KASAN kernel: 2 million fuzzed packets,
+  robustness and stress pass.
 - COBALT against sch_cake (`test/cobalt-diff.sh`, sch_cake at
   `torvalds/linux` 700b4c6c70d6): both implementations are extracted from
   their sources, built side by side and driven with the same random
