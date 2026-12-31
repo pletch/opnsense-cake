@@ -199,8 +199,15 @@ scripts are in [`test/`](test/); the design they test is in
   scenarios. With many flows on two hosts, where rounds are skipped too,
   each host's share of the link stays within 0.5% of the link of
   sch_cake's. The lockstep and link clock comparisons, up to 48 flows,
-  never get that far and match as before. Userland only: not yet timed on
-  a kernel.
+  never get that far and match as before.
+  On the bench (OPNsense 27.1 beta kernel, i5-12600K, 1000 flows from one
+  host, `cake besteffort`), the longest cake_dequeue(), old and new: UDP at
+  10 Mbit/s 42.6 and 0.43 ms, at 100 Mbit/s 17.3 and 0.46 ms, at 500 Mbit/s
+  4.1 and 0.89 ms; TCP at 100 Mbit/s 10.4 and 0.34 ms. With `dummynet-st`
+  at `release_us` 100, two runs each, the latest release: UDP at 10 Mbit/s
+  34.5 and 54.2 ms before, 0.3 and 0.3 ms after; TCP at 100 Mbit/s 10.2
+  and 6.4 ms before, 0.8 and 2.3 ms after, with 0.33% and 0.55% of the
+  releases late before and 0.01% after.
 - COBALT against sch_cake (`test/cobalt-diff.sh`, sch_cake at
   `torvalds/linux` 700b4c6c70d6): both implementations are extracted from
   their sources, built side by side and driven with the same random
