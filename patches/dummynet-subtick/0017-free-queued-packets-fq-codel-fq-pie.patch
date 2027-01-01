@@ -1,0 +1,61 @@
+From 7118da6afe1cb85f074c0c4e3d455b8758842479 Mon Sep 17 00:00:00 2001
+From: Nick Hainke <nick.hainke@posteo.de>
+Date: Thu, 31 Dec 2026 13:57:17 +0100
+Subject: [PATCH] dummynet: free queued packets when deleting fq_codel and
+ fq_pie
+
+fq_codel_free_sched() and fq_pie_free_sched() free the flow array but not
+the packets still queued in it.  Replacing the scheduler of a busy pipe
+leaks them, until no mbuf clusters are left.
+
+Walk the lists of active flows, not the array: a configuration change may
+already have changed flows_cnt.
+
+Signed-off-by: Nick Hainke <nick.hainke@posteo.de>
+---
+ sys/netpfil/ipfw/dn_sched_fq_codel.c | 7 +++++++
+ sys/netpfil/ipfw/dn_sched_fq_pie.c   | 9 ++++++++-
+ 2 files changed, 15 insertions(+), 1 deletion(-)
+
+diff --git a/sys/netpfil/ipfw/dn_sched_fq_codel.c b/sys/netpfil/ipfw/dn_sched_fq_codel.c
+index da1084913656e7..de50ac32b1cad0 100644
+--- a/sys/netpfil/ipfw/dn_sched_fq_codel.c
++++ b/sys/netpfil/ipfw/dn_sched_fq_codel.c
+@@ -484,6 +484,13 @@ static int
+ fq_codel_free_sched(struct dn_sch_inst *_si)
+ {
+ 	struct fq_codel_si *si = (struct fq_codel_si *)_si ;
++	struct fq_codel_flow *f;
++
++	/* free the queued packets, only flows on a list have any */
++	STAILQ_FOREACH(f, &si->newflows, flowchain)
++		dn_free_pkts(f->mq.head);
++	STAILQ_FOREACH(f, &si->oldflows, flowchain)
++		dn_free_pkts(f->mq.head);
+ 
+ 	/* free the flows array */
+ 	free(si->flows , M_DUMMYNET);
+diff --git a/sys/netpfil/ipfw/dn_sched_fq_pie.c b/sys/netpfil/ipfw/dn_sched_fq_pie.c
+index 90f67d59748043..25c03c46c23df2 100644
+--- a/sys/netpfil/ipfw/dn_sched_fq_pie.c
++++ b/sys/netpfil/ipfw/dn_sched_fq_pie.c
+@@ -1077,11 +1077,18 @@ fq_pie_free_sched(struct dn_sch_inst *_si)
+ {
+ 	struct fq_pie_si *si;
+ 	struct fq_pie_schk *schk;
+-	struct fq_pie_flow *flows;
++	struct fq_pie_flow *f, *flows;
+ 	int i;
+ 
+ 	si = (struct fq_pie_si *)_si;
+ 	schk = (struct fq_pie_schk *)(_si->sched+1);
++
++	/* free the queued packets, only flows on a list have any */
++	STAILQ_FOREACH(f, &si->newflows, flowchain)
++		dn_free_pkts(f->mq.head);
++	STAILQ_FOREACH(f, &si->oldflows, flowchain)
++		dn_free_pkts(f->mq.head);
++
+ 	flows = si->si_extra->flows;
+ 	for (i = 0; i < schk->cfg.flows_cnt; i++) {
+ 		pie_cleanup(&flows[i]);
