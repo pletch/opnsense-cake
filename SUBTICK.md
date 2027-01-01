@@ -1731,7 +1731,8 @@ None were left after 40 switches between the two under 2000 packets/s.
 The same on OPNsense 26.7.11's kernel, three runs of each: 297-303 left
 with stock `dummynet.ko`, 298-299 with 0001 to 0016, none with 0017 (4 in
 one FQ-PIE run), none after 40 switches under load. `robustness.sh`
-(`CAKE_DEBUG`) passes; the other two were not run there.
+(`CAKE_DEBUG`) passes; the other two were run there with 0017 to 0019
+(below).
 
 **Patch 0018: FQ-CoDel and FQ-PIE keep their own flow count.** Changing
 "flows" on a scheduler with packets queued updated the count at once, but
@@ -1768,9 +1769,9 @@ FQ-PIE: no panic, no mbufs left, the module unloads. `robustness.sh`,
 pass.
 
 The same flow-count tests pass on OPNsense 26.7.11's kernel, as do the leak
-test (4 mbufs left in one FQ-CoDel run of three, otherwise none) and
-`robustness.sh` (`CAKE_DEBUG`). The stress and park suites were not run
-there.
+test (4 mbufs left in one FQ-CoDel run of three, otherwise none),
+`robustness.sh`, `subtick-stress.sh` (both `CAKE_DEBUG`) and
+`subtick-park.sh` with FQ-CoDel.
 
 **Not tested:** RED's drop decisions across a park (see above; the
 clock they read is tested);
