@@ -37,7 +37,7 @@
 
 set -e
 
-VERSION=1.0.21
+VERSION=1.0.22
 # where the sources of the package are published
 WWW=${WWW:-https://github.com/pletch/opnsense-cake}
 SRCDIR=${SRCDIR:-/usr/src}

@@ -14,7 +14,40 @@ built in, the plugin uses that CAKE, and sub-tick release replaces it.
 Plugin Changelog
 ================
 
-1.4.21
+1.4.22
+
+* os-cake 1.4.22: dn_cake.ko has the crash guard dummynet-st has. After a
+  panic, or when the system went down while loading it, it stays out at
+  the next boot and the pipes use their own scheduler, until "Try again
+  after the crash" on the CAKE page. So it does after the second boot in
+  a row that ended without a clean shutdown; one power cut does not count.
+  Contributed by Nick Hainke
+* os-cake 1.4.22: a hard reset or power cut could be taken for an orderly
+  reboot, and not count, when another kernel message ran into the warning
+  that tells them apart. This is in dummynet-st's guard since 1.4.8
+* os-cake 1.4.22: when another run of the shaper hangs for two minutes,
+  Apply loads the pipes with their own scheduler and no longer goes ahead
+  beside it. The next Apply brings CAKE back
+* os-cake 1.4.22: files left empty or missing by a power cut during an
+  install no longer stop the boot before the network is up, and the
+  shaper still loads its pipes. Contributed by Nick Hainke
+* os-cake 1.4.22: the status (api/cake/service/status) lists every pipe
+  with its scheduler and bandwidth, CAKE or not, and the versions of the
+  packages. The new privilege "Status: Shaper: CAKE" allows reading it
+  and nothing else. Contributed by Nick Hainke
+* dummynet-st 1.0.22: deleting or replacing an FQ-CoDel or FQ-PIE pipe's
+  scheduler frees the packets queued in it. They were lost for good,
+  for example when switching a busy pipe to CAKE. By Nick Hainke
+* dummynet-st 1.0.22: changing "flows" of an FQ-CoDel or FQ-PIE pipe in
+  use no longer panics (raising it) or leaks memory (lowering it, FQ-PIE).
+  The new number applies when the pipe is next created
+* dummynet-st 1.0.22: 65536 flows, possible from the command line only, no
+  longer panics. By Maxim Konovalov
+* These three are bugs of FreeBSD's dummynet: with sub-tick release off,
+  OPNsense's own dummynet.ko still has them
+* cake-kmod 1.5.22: unchanged from 1.5.21
+
+1.4.21 (not published, part of 1.4.22)
 
 * cake-kmod 1.5.21 and dummynet-st 1.0.21 (their CAKE): no more long
   pauses when one host has very many busy flows. Choosing the next packet

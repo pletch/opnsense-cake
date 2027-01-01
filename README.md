@@ -441,6 +441,8 @@ use it if you run a Realtek NIC without RSS, or with "out" rules.
   and keeps it out across later boots (`/conf/dummynet-st.held`).
   The wrapper then uses the stock dummynet, and the CAKE page says why,
   until *Try again after the crash* there (from os-cake 1.4.8; before, Apply).
+  From os-cake 1.4.22, `dn_cake.ko` has the same guard (`/conf/cake-kmod.*`);
+  while it is held, each pipe uses its own scheduler.
 
 Details, and building the packages yourself, are in
 [`plugin/README.md`](plugin/README.md).
