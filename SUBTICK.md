@@ -1707,6 +1707,32 @@ replaces a table, and the released packets wait for it as all others do.
 On the bench, filling a table with a million entries gave a release 327
 ms late, and pings stalled as long with ipfw off.
 
+**Patch 0017: FQ-CoDel and FQ-PIE free their queued packets.** By Nick
+Hainke, as submitted to FreeBSD (freebsd-src pull request 2692). Both
+freed their flows when a scheduler was deleted or its type changed, but
+not the packets still queued in them, so switching a busy pipe to CAKE
+lost that many mbufs for good. CAKE frees its own. Stock dummynet has the
+bug too and keeps it until FreeBSD or OPNsense takes the fix.
+
+2026-12-31, VM 210 on OPNsense 27.1.b's kernel: about 300 UDP packets
+queued at 8 kbit/s, then the scheduler replaced or deleted, one to three
+runs of each. Mbufs still in use afterward:
+
+| | FQ-CoDel | FQ-PIE |
+|---|---|---|
+| stock `dummynet.ko` | 298-299 | 299 |
+| 0001 to 0016 | 298-299 | 299 |
+| with 0017 | 0 (4 in one run) | 0 |
+
+None were left after 40 switches between the two under 2000 packets/s.
+`robustness.sh`, `subtick-stress.sh` (both `CAKE_DEBUG`) and
+`subtick-park.sh` with FQ-CoDel pass.
+
+The same on OPNsense 26.7.11's kernel, three runs of each: 297-303 left
+with stock `dummynet.ko`, 298-299 with 0001 to 0016, none with 0017 (4 in
+one FQ-PIE run), none after 40 switches under load. `robustness.sh`
+(`CAKE_DEBUG`) passes; the other two were not run there.
+
 **Not tested:** RED's drop decisions across a park (see above; the
 clock they read is tested);
 FQ-CoDel and the other schedulers with parking (only CAKE pipes; the
