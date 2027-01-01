@@ -90,6 +90,59 @@ def tin_stats():
     return result
 
 
+def package_versions():
+    """ the installed versions of the packages, {} when pkg does not answer (an update) """
+    try:
+        out = subprocess.run(['/usr/local/sbin/pkg', 'query', '%n %v', 'os-cake', 'cake-kmod', 'dummynet-st'],
+                             capture_output=True, text=True, timeout=5).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return {}
+    return dict(line.split() for line in out.splitlines())
+
+
+def sched_show(cake_loaded):
+    """ what dnctl shows of the running schedulers, '' without any, None when it fails """
+    try:
+        out = subprocess.run([dnctl_path() if cake_loaded else '/sbin/dnctl', 'sched', 'show'],
+                             capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    # it exits 0 without output also when its kernel query fails; the kernel's own count
+    # tells (no such sysctl: dummynet is not loaded)
+    if out.returncode != 0 or (not out.stdout.strip() and
+                               sysctl('net.inet.ip.dummynet.schk_count') not in (None, '0')):
+        return None
+    return out.stdout
+
+
+def running_pipes(shown, descriptions):
+    """ what every pipe runs in the kernel, CAKE or not, and its rate in bit/s (0: none)
+    :param shown: sched_show()
+    :return: list of {pipe, description, scheduler, bandwidth}, None when dnctl failed; a
+             bandwidth is None when its line is not understood
+    """
+    if shown is None:
+        return None
+    units = {'bit/s': 1, 'Kbit/s': 10 ** 3, 'Mbit/s': 10 ** 6, 'Gbit/s': 10 ** 9}
+    result = []
+    for line in shown.splitlines():
+        parts = line.split()
+        if parts and parts[0].endswith(':') and parts[0][:-1].isdigit():
+            # dnctl pads the number to five digits
+            pipe = str(int(parts[0][:-1]))
+            rate = None
+            if parts[1:2] == ['unlimited']:
+                rate = 0
+            elif len(parts) > 2 and parts[2] in units:
+                rate = round(float(parts[1]) * units[parts[2]])
+            result.append({'pipe': pipe, 'description': descriptions.get(pipe, ''),
+                           'scheduler': None, 'bandwidth': rate})
+        elif len(parts) > 3 and parts[0] == 'sched' and parts[2] == 'type' and result \
+                and result[-1]['pipe'] == parts[1]:
+            result[-1]['scheduler'] = parts[3]
+    return result
+
+
 def pipe_descriptions():
     """ traffic shaper pipe descriptions by pipe number
     :return: dict
@@ -137,6 +190,7 @@ if __name__ == '__main__':
         # CAKE is built into the loaded dummynet, dn_cake.ko does not apply
         result['usable'], result['reason'] = True, ''
     result['status'] = 'ok'
+    result['packages'] = package_versions()
     result['schedulers'] = []
     # dummynet times everything in clock ticks, and FreeBSD drops to 100 Hz
     # in a virtual machine
@@ -185,9 +239,12 @@ if __name__ == '__main__':
         result['warnings'].append('the loaded dn_cake.ko is not the one installed: Apply replaces it, '
                                   'unless a CAKE pipe the plugin does not manage holds it (see the system log)')
     cake_loaded = result['loaded'] or st['loaded']
-    if cake_loaded:
+    shown = sched_show(cake_loaded)
+    if shown is None:
+        result['warnings'].append('dnctl failed: what the pipes run is not known')
+    if cake_loaded and shown is not None:
         sched = None
-        for line in subprocess.run([dnctl_path(), 'sched', 'show'], capture_output=True, text=True).stdout.split('\n'):
+        for line in shown.split('\n'):
             parts = line.split()
             if len(parts) > 3 and parts[0] == 'sched' and parts[2] == 'type':
                 sched = parts[1] if parts[3] == 'CAKE' else None
@@ -198,6 +255,7 @@ if __name__ == '__main__':
     stats = tin_stats() if cake_loaded else None
     result['stats_available'] = stats is not None
     descriptions = pipe_descriptions()
+    result['pipes'] = running_pipes(shown, descriptions)
     for scheduler in result['schedulers']:
         scheduler['description'] = descriptions.get(scheduler['sched'], '')
         scheduler['instances'] = stats.get(scheduler['sched'], []) if stats else []

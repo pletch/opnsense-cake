@@ -1105,5 +1105,39 @@ class TinStats(unittest.TestCase):
                     self.assertEqual(self.stats(out), self.stats(self.TINS))
 
 
+class RunningPipes(unittest.TestCase):
+    SHOWN = """10000:   1.001 Mbit/s    0 ms burst 0
+q75536  50 sl. 0 flows (1 buckets) sched 10000 weight 0 lmax 0 pri 0 droptail
+ sched 10000 type CAKE flags 0x0 0 buckets 0 active
+00007: unlimited         0 ms burst 0
+ sched 7 type WF2Q+ flags 0x0 0 buckets 0 active
+00008:  12.000 parsec    0 ms burst 0
+"""
+
+    def test_pipes(self):
+        self.assertEqual(
+            [tuple(p.values()) for p in status.running_pipes(self.SHOWN, {'7': 'seven'})],
+            [('10000', '', 'CAKE', 1001000), ('7', 'seven', 'WF2Q+', 0), ('8', '', None, None)])
+
+    def test_sched_show(self):
+        run, sysctl = lib.subprocess.run, status.sysctl
+        try:
+            for returncode, stdout, count, expected in [
+                    (0, self.SHOWN, '6', self.SHOWN),
+                    (0, '', '0', ''),       # no pipes
+                    (0, '', None, ''),      # dummynet is not loaded
+                    (0, '', '6', None),     # dnctl's kernel query failed
+                    (1, '', '0', None)]:
+                lib.subprocess.run = lambda args, **kw: lib.subprocess.CompletedProcess(args, returncode, stdout, '')
+                status.sysctl = lambda name: count
+                self.assertEqual(status.sched_show(False), expected, (returncode, stdout, count))
+        finally:
+            lib.subprocess.run, status.sysctl = run, sysctl
+
+    def test_dnctl_failed(self):
+        self.assertIsNone(status.running_pipes(None, {}))
+        self.assertEqual(status.running_pipes('', {}), [])
+
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)
