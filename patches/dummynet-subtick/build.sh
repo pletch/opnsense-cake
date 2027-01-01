@@ -36,6 +36,14 @@ cp "${SRCDIR}/sys/conf/files" "${WRK}/src/sys/conf/"
 cp -R "${SRCDIR}/sbin/ipfw" "${WRK}/src/sbin/"
 patch -s -d "${WRK}/src" -p1 < "${TOP}/patches/opnsense-src-cake.patch"
 for P in $(cat "${HERE}/series"); do
+	# FreeBSD 6805375783d0 fixes what 0007 does; opnsense/src has it on
+	# stable/26.7 since be124642dae0, after 26.7.11's kernel
+	if [ "${P}" = 0007-copy-obj-sched-length.patch ] &&
+	    grep -q '__containerof(_o, struct dn_schk, sch)' \
+	    "${WRK}/src/sys/netpfil/ipfw/ip_dummynet.c"; then
+		echo ">>> ${P}: already fixed in ${SRCDIR}, skipped"
+		continue
+	fi
 	patch -s -d "${WRK}/src" -p1 < "${HERE}/${P}"
 done
 
