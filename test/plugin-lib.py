@@ -12,6 +12,7 @@ import os
 import sys
 import tempfile
 import unittest
+import unittest.mock
 
 # no __pycache__ in the plugin's source tree, which is packaged as it is
 sys.dont_write_bytecode = True
@@ -47,6 +48,188 @@ def config(shaper_pipes, cake_pipes, queues=(), rules=()):
     f.write(xml)
     f.close()
     return f.name
+
+
+class KmodHeld(unittest.TestCase):
+    """ dn_cake.ko stays out after a panic or two unclean ends in a row with it in use """
+    NAMES = ('KMOD_LOADING', 'KMOD_ACTIVE', 'KMOD_ACTIVE_BOOT', 'KMOD_UNCLEAN', 'KMOD_HELD')
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.saved = {n: getattr(lib, n) for n in self.NAMES + ('previous_boot_end', 'crash_saved_since')}
+        for n in self.NAMES:
+            setattr(lib, n, os.path.join(self.dir.name, n))
+        self.end, self.dump = None, False
+        lib.previous_boot_end = lambda: self.end
+        lib.crash_saved_since = lambda path: self.dump
+
+    def tearDown(self):
+        for n, value in self.saved.items():
+            setattr(lib, n, value)
+        self.dir.cleanup()
+
+    def boot(self, end=None, dump=False):
+        """ the next boot: /var/run is empty """
+        self.end, self.dump = end, dump
+        if os.path.exists(lib.KMOD_ACTIVE_BOOT):
+            os.unlink(lib.KMOD_ACTIVE_BOOT)
+
+    def judge(self):
+        """ as the wrapper's runs in one boot do
+        :return: why it stays out, None when it may be loaded
+        """
+        lib.kmod_judge()
+        held = lib.kmod_held()
+        lib.kmod_judge()
+        self.assertEqual(lib.kmod_held(), held)
+        return held
+
+    def markers(self):
+        return sorted(os.listdir(self.dir.name))
+
+    def test_first_load(self):
+        self.assertIsNone(self.judge())
+        self.assertTrue(lib.kmod_active(True))
+        self.assertIsNone(self.judge())         # this boot's own marker
+        self.assertEqual(self.markers(), ['KMOD_ACTIVE', 'KMOD_ACTIVE_BOOT'])
+
+    def test_panic_and_retry(self):
+        lib.kmod_active(True)
+        self.boot('panic')
+        self.assertIn('panicked', self.judge())
+        self.boot('reboot')                     # held across clean boots
+        self.assertIn('panicked', self.judge())
+        self.assertEqual(self.markers(), ['KMOD_HELD'])
+        os.unlink(lib.KMOD_HELD)                # the retry action
+        self.assertIsNone(self.judge())
+
+    def test_unclean_ends(self):
+        lib.kmod_active(True)
+        self.boot(None)
+        self.assertIsNone(self.judge())         # one power cut
+        self.boot(None)
+        self.assertIsNone(self.judge())         # not in use in that boot
+        lib.kmod_active(True)
+        self.assertTrue(lib.kmod_active(False))     # a reload does not reset the count
+        lib.kmod_active(True)
+        self.boot(None)
+        self.assertIn('two boots in a row', self.judge())
+        self.assertEqual(self.markers(), ['KMOD_HELD'])
+
+    def test_orderly_reboot(self):
+        """ reboot(8), without the shutdown scripts, resets the count """
+        for in_use in [True, False]:
+            lib.kmod_active(True)
+            self.boot(None)
+            self.assertIsNone(self.judge())
+            lib.kmod_active(in_use)
+            self.boot('reboot')
+            self.assertIsNone(self.judge())
+            self.assertEqual(self.markers(), [])
+
+    def test_dump_without_message_buffer(self):
+        for end in [None, 'reboot']:
+            lib.kmod_active(True)
+            self.boot(end, dump=True)
+            self.assertIn('panicked', self.judge())
+            os.unlink(lib.KMOD_HELD)
+
+    def test_down_while_loading(self):
+        lib.kmod_active(True)
+        self.assertTrue(lib.kmod_loading(True))
+        self.boot(None)
+        self.assertTrue(lib.kmod_loading(False))    # not this boot's: stays
+        self.assertIn('while it was loading', self.judge())
+        self.assertEqual(self.markers(), ['KMOD_HELD'])
+
+    def test_loaded(self):
+        lib.kmod_active(True)
+        lib.kmod_loading(True)
+        self.assertTrue(lib.kmod_loading(False))
+        self.assertEqual(self.markers(), ['KMOD_ACTIVE', 'KMOD_ACTIVE_BOOT'])
+
+    def test_unloaded(self):
+        lib.kmod_active(True)
+        self.assertTrue(lib.kmod_active(False))
+        self.boot('panic')
+        self.assertIsNone(self.judge())
+
+    def test_no_marker_no_load(self):
+        lib.KMOD_ACTIVE = os.path.join(self.dir.name, 'missing', 'active')
+        self.assertFalse(lib.kmod_active(True))
+
+    def test_marker_not_synced(self):
+        sync_dir, lib.sync_dir = lib.sync_dir, lambda path: False
+        try:
+            self.assertFalse(lib.kmod_active(True))
+            self.assertFalse(lib.kmod_active(True))     # nor at the next call
+        finally:
+            lib.sync_dir = sync_dir
+        self.assertTrue(lib.kmod_active(True))
+
+    def test_status_changes_nothing(self):
+        lib.kmod_active(True)
+        for end in ['reboot', 'panic']:
+            self.boot(end)
+            before = sorted(os.listdir(self.dir.name))
+            self.assertIsNone(lib.kmod_held())
+            self.assertEqual(sorted(os.listdir(self.dir.name)), before)
+        self.assertIn('panicked', self.judge())
+
+    def test_down_again_while_judging(self):
+        lib.kmod_active(True)
+        self.boot('panic')
+        remove_file, lib.remove_file = lib.remove_file, lambda path: None
+        try:
+            self.assertIn('panicked', self.judge())
+        finally:
+            lib.remove_file = remove_file
+        self.boot('reboot')
+        self.assertIn('panicked', self.judge())
+        self.assertEqual(self.markers(), ['KMOD_HELD'])
+
+    def test_verdict_not_readable_once(self):
+        lib.kmod_active(True)
+        self.boot('panic')
+        os.mkdir(lib.KMOD_HELD)                 # open() fails
+        self.assertRaises(OSError, lib.kmod_judge)
+        self.assertIn('cannot be read', lib.kmod_held())
+        os.rmdir(lib.KMOD_HELD)
+        self.assertIn('panicked', self.judge())
+
+    def test_judged_not_synced(self):
+        for end, left in [('panic', 'KMOD_ACTIVE'), (None, 'KMOD_UNCLEAN')]:
+            lib.kmod_active(True)
+            self.boot(end)
+            sync_dir, lib.sync_dir = lib.sync_dir, lambda path: False
+            try:
+                self.assertRaises(OSError, lib.kmod_judge)
+            finally:
+                lib.sync_dir = sync_dir
+            self.assertEqual(self.markers(), [left])
+
+    def test_marker_file_not_synced(self):
+        fsync = os.fsync
+
+        def fail(fd):
+            raise OSError('fsync')
+        os.fsync = fail
+        try:
+            self.assertFalse(lib.kmod_active(True))
+        finally:
+            os.fsync = fsync
+        self.assertFalse(os.path.exists(lib.KMOD_ACTIVE))
+
+    def test_unload(self):
+        run = lib.subprocess.run
+        for answer, kept in [(0, True), (71, True), (1, False)]:
+            lib.kmod_active(True)
+            lib.subprocess.run = lambda args, **kw: lib.subprocess.CompletedProcess(args, answer)
+            try:
+                lib.kmod_unload()
+            finally:
+                lib.subprocess.run = run
+            self.assertEqual(os.path.exists(lib.KMOD_ACTIVE), kept)
 
 
 class RulesOnCakePipes(unittest.TestCase):
@@ -677,7 +860,7 @@ class Subtick(unittest.TestCase):
         self.assertFalse(st['usable'])
         self.assertTrue(st['held'])
         self.assertIn('went down while dummynet-st was loading', st['reason'])
-        self.assertIn('Try dummynet-st again', st['reason'])
+        self.assertIn('Try again after the crash', st['reason'])
         lib.st_trying(False)
         self.assertTrue(lib.st_status()['usable'])
 
@@ -921,15 +1104,40 @@ class WrapperLock(unittest.TestCase):
         f_lock.close()
         self.assertFalse(self.held(None))
 
-    def test_waits_then_goes_ahead(self):
+    def test_waits_then_gives_up(self):
         import time
         first = self.dnctl.lock_run()
         start = time.monotonic()
         second = self.dnctl.lock_run()
         self.assertGreaterEqual(time.monotonic() - start, 0.5)
-        self.assertIsNotNone(second)
+        self.assertIsNone(second)
         first.close()
-        second.close()
+
+    def test_without_the_lock(self):
+        """ the rules as they are, no module and no marker touched """
+        import builtins
+        import runpy
+        calls, saved = [], (lib.subprocess.run, lib.kmod_judge, lib.set_active, sys.argv)
+        lib.subprocess.run = lambda args, **kw: calls.append(args) or lib.subprocess.CompletedProcess(args, 0)
+        lib.kmod_judge = lambda: self.fail('judged without the lock')
+        lib.set_active = lambda active: None
+        sys.argv = ['dnctl.py', 'rules']
+        real_open = open
+        builtins.open = lambda path, *a, **kw: self.no_lock(real_open, path, *a, **kw)
+        try:
+            with self.assertRaises(SystemExit) as result:
+                runpy.run_path(self.dnctl.__file__, run_name='__main__')
+        finally:
+            builtins.open = real_open
+            lib.subprocess.run, lib.kmod_judge, lib.set_active, sys.argv = saved
+        self.assertEqual(result.exception.code, 0)
+        self.assertEqual(calls, [['/sbin/dnctl', 'rules']])
+
+    @staticmethod
+    def no_lock(real_open, path, *args, **kw):
+        if path == '/var/run/cake-dnctl.lock':
+            raise PermissionError(path)
+        return real_open(path, *args, **kw)
 
     def test_waits_for_release(self):
         import threading
@@ -950,7 +1158,8 @@ class KernelSets(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.TemporaryDirectory()
         names = ('KMOD_SETS', 'ST_SETS', 'DUMMYNET', 'DNCTL', 'KMOD_KERNEL', 'ST_KERNEL', 'ST_LOADED',
-                 'ST_TRYING', 'KMOD_LOADED')
+                 'ST_TRYING', 'KMOD_LOADED', 'KMOD_LOADING', 'KMOD_ACTIVE', 'KMOD_ACTIVE_BOOT', 'KMOD_UNCLEAN',
+                 'KMOD_HELD')
         self.saved = {n: getattr(lib, n) for n in names}
         self.saved_run = lib.subprocess.run
         d = self.dir.name
@@ -1034,6 +1243,39 @@ class KernelSets(unittest.TestCase):
         result = lib.kmod_status(load=True)
         self.assertTrue(result['usable'], result['reason'])
         self.assertEqual(self.loads, [b])
+        self.assertTrue(os.path.exists(lib.KMOD_ACTIVE))
+
+    def test_loading_marker(self):
+        """ there from before the load until the first rules are in, whatever comes of them """
+        import dnctl
+        self.two_kmod_sets()
+        seen = []
+
+        def see(result):
+            seen.append(os.path.exists(lib.KMOD_LOADING))
+            return result
+
+        lib.subprocess.run = lambda args, **kw: see(self.run_cmd(args)) if 'kldload' in args[0] else self.run_cmd(args)
+        stubs = {'lock_run': lambda: True, 'cake_pipes': lambda errors: {'10000': []}, 'cake_enabled': lambda: 1,
+                 'rules_on_cake_pipes': list, 'subtick_settings': lambda: (False, 100, 'cake'),
+                 'st_status': lambda: {'usable': False}, 'load_dummynet': lambda fork: True,
+                 'st_active': lambda active: None, 'set_active': lambda active: None}
+        for result, left in [(0, True), (1, False), (None, False)]:
+            stubs['load_cake'] = lambda rules, pipes: see(result + 0)   # None: an exception
+            with unittest.mock.patch.multiple(dnctl, **stubs), self.assertRaises(SystemExit):
+                dnctl.main()
+            self.assertEqual(os.path.exists(lib.KMOD_ACTIVE), left, result)
+            self.assertFalse(os.path.exists(lib.KMOD_LOADING), result)
+        self.assertEqual(seen, [True] * 5)
+
+    def test_status_held(self):
+        self.two_kmod_sets()
+        self.write(lib.KMOD_HELD, b'the system panicked while it was in use')
+        result = lib.kmod_status(load=True)
+        self.assertFalse(result['usable'])
+        self.assertTrue(result['held'])
+        self.assertIn('panicked', result['reason'])
+        self.assertEqual(self.loads, [])
 
     def test_status_no_matching_set(self):
         self.two_kmod_sets()

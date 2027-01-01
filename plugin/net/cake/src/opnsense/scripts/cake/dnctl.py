@@ -50,7 +50,8 @@ import sys
 import syslog
 import tempfile
 import time
-from lib import cake_enabled, cake_pipes, dnctl_path, kmod_status, kmod_current, set_active, \
+from lib import cake_enabled, cake_pipes, dnctl_path, kmod_judge, kmod_loading, kmod_status, \
+    kmod_current, kmod_unload, set_active, \
     keep_tag_blockers, keep_tag_wanted, load_dummynet, rules_on_cake_pipes, set_keep_tag, \
     set_release, shaper_pipes, st_active, st_file, st_loaded, st_status, st_trying, subtick_settings
 
@@ -88,7 +89,7 @@ def keep_tag():
 def lock_run():
     """ wait for any other run of the wrapper to finish, LOCK_WAIT seconds at most: a
     run that hangs must not keep the shaper down for good
-    :return: the lock file, open while this run lasts (None if it could not be opened)
+    :return: the lock file, open while this run lasts, None without the lock
     """
     try:
         f_lock = open(LOCK, 'a')
@@ -101,12 +102,12 @@ def lock_run():
             return f_lock
         except BlockingIOError:
             if time.monotonic() > deadline:
-                syslog.syslog(syslog.LOG_WARNING, 'another run still holds %s after %d s, going ahead'
-                              % (LOCK, LOCK_WAIT))
-                return f_lock
+                f_lock.close()
+                return None
             time.sleep(0.2)
         except OSError:
-            return f_lock
+            f_lock.close()
+            return None
 
 
 def load_stock(rules_file):
@@ -115,7 +116,7 @@ def load_stock(rules_file):
     """
     result = subprocess.run(['/sbin/dnctl', rules_file]).returncode
     # no CAKE scheduler is left, dummynet refuses the unload otherwise
-    subprocess.run(['/sbin/kldunload', '-n', 'dn_cake.ko'], capture_output=True)
+    kmod_unload()
     return result
 
 
@@ -145,9 +146,17 @@ def main():
     rules_file = sys.argv[1] if len(sys.argv) > 1 else '/usr/local/etc/dnctl.conf'
     syslog.openlog('cake', facility=syslog.LOG_LOCAL4)
     lock = lock_run()
+    if lock is None:
+        # another run may be about to load a module, its marker already written: leave both
+        syslog.syslog(syslog.LOG_ERR, 'no lock on %s, pipes keep their own scheduler' % LOCK)
+        result = subprocess.run(['/sbin/dnctl', rules_file]).returncode
+        set_active(False)
+        sys.exit(result)
     # any failure on the CAKE path falls back to the rules as they are, so the
     # shaper always comes up
     try:
+        # also when nothing needs dn_cake.ko now: the next boot can no longer tell
+        kmod_judge()
         errors = []
         pipes = cake_pipes(errors)
         # entries skipped (a mask, invalid settings, the pipe gone) leave the service stopped
@@ -207,6 +216,7 @@ def main():
                 pipes = dict()
         if pipes:
             result = load_cake(rules_file, pipes)
+            kmod_loading(False)
             if result == 0:
                 set_active(len(pipes) == enabled and not bypassed)
                 sys.exit(0)

@@ -69,7 +69,7 @@ ST_TRYING = '/conf/dummynet-st.loading'
 # /var/run, which a boot clears, tells this boot's marker from one an earlier boot left
 # behind. Then the kernel's message buffer says how that boot ended: an orderly reboot
 # (reboot(8) skips the shutdown scripts) is clean, a panic keeps the stock dummynet until
-# the retry action ("Try dummynet-st again" on the CAKE page), and an end it does not
+# the retry action ("Try again after the crash" on the CAKE page), and an end it does not
 # explain (a power cut, a reset, a hang) does so only the ST_UNCLEAN_MAX'th time in a row
 # (ST_UNCLEAN counts them; a clean shutdown or the retry action clears it). A machine that
 # clears its memory at boot keeps no message buffer: there a crash dump saved at this
@@ -85,8 +85,19 @@ ST_HELD = '/conf/dummynet-st.held'
 # where savecore(8) puts a crash dump at boot (/usr/local/etc/rc.subr.d/crashdump)
 CRASH_DIR = '/var/crash'
 # the end of the reason a crash keeps dummynet-st out for
-ST_RETRY = 'Try dummynet-st again on the CAKE page loads it again'
+ST_RETRY = 'Try again after the crash on the CAKE page loads it again'
 ST_CHECKED = '/var/run/dummynet-st.checked'
+# the same guard for dn_cake.ko. Written before it is loaded, as no marker means no load:
+# KMOD_LOADING until its first rules are in, KMOD_ACTIVE (with its twin) while it is in use.
+# After the first unclean end KMOD_ACTIVE becomes KMOD_UNCLEAN. KMOD_HELD says why it stays
+# out until the retry action
+KMOD_LOADING = '/conf/cake-kmod.loading'
+KMOD_ACTIVE = '/conf/cake-kmod.active'
+KMOD_ACTIVE_BOOT = '/var/run/cake-kmod.active'
+KMOD_UNCLEAN = '/conf/cake-kmod.unclean'
+KMOD_HELD = '/conf/cake-kmod.held'
+# the shaper's rules, as OPNsense generates them
+SHAPER_CONF = '/usr/local/etc/dnctl.conf'
 # net.inet.ip.dummynet.release_us when the setting is missing or invalid
 RELEASE_DEFAULT = 250
 
@@ -484,6 +495,7 @@ def kmod_status(load=False):
     """
     result = {
         'installed': kmod_installed() and os.access(DNCTL, os.X_OK),
+        'held': False,
         'kernel_built': None,
         'kernel_running': os.uname().release,
         'loaded': subprocess.run(['/sbin/kldstat', '-q', '-m', 'dn_cake']).returncode == 0,
@@ -518,6 +530,14 @@ def kmod_status(load=False):
     else:
         # the release alone misses a dummynet changed by an update within it
         result['dummynet'], result['reason'] = dummynet_check()
+        held = kmod_held()
+        if result['reason'] == '' and held is not None and not result['loaded']:
+            result['held'] = True
+            result['reason'] = 'dn_cake.ko stays out: %s; Try again after the crash on the CAKE page loads it again' % held
+        if result['reason'] == '' and load and \
+                not (kmod_active(True) and (result['loaded'] or kmod_loading(True))):
+            # without the markers, a crash would not keep it out at the next boot
+            result['reason'] = 'cannot write its markers in %s' % os.path.dirname(KMOD_ACTIVE)
         if result['reason'] == '' and not result['loaded'] and load:
             path = kmod_file()
             if path is not None and subprocess.run(['/sbin/kldload', '-n', path],
@@ -654,7 +674,7 @@ def load_dummynet(fork):
         return True
     for what in ['pipe', 'sched', 'queue']:
         subprocess.run(['/sbin/ipfw', '-q', what, 'flush'], capture_output=True)
-    subprocess.run(['/sbin/kldunload', '-n', 'dn_cake.ko'], capture_output=True)
+    kmod_unload()
     for name in ['dummynet_st.ko', 'dummynet.ko']:
         subprocess.run(['/sbin/kldunload', '-n', name], capture_output=True)
     if fork:
@@ -675,8 +695,10 @@ def load_dummynet(fork):
 
 
 def sync_dir(path):
-    """ write a directory's entries to disk: a marker made or removed just before a power
-    cut or a reset is otherwise lost, or left behind """
+    """ write a directory's entries (or a file) to disk: a marker made or removed just before a power
+    cut or a reset is otherwise lost, or left behind
+    :return: whether that worked
+    """
     try:
         fd = os.open(path, os.O_RDONLY)
         try:
@@ -684,7 +706,8 @@ def sync_dir(path):
         finally:
             os.close(fd)
     except OSError:
-        pass
+        return False
+    return True
 
 
 def st_trying(trying):
@@ -837,6 +860,122 @@ def st_crashed():
     except OSError:
         pass
     return verdict or None
+
+
+def kmod_mark(path, text):
+    """ write a marker the guard relies on: it is there only once the disk has confirmed it,
+    otherwise OSError """
+    try:
+        write_file(path + '.new', text)
+        os.replace(path + '.new', path)
+        if not sync_dir(os.path.dirname(path)):
+            raise OSError('%s cannot be synced' % os.path.dirname(path))
+    except OSError:
+        for name in (path + '.new', path):
+            remove_file(name)
+        raise
+
+
+def kmod_active(active):
+    """ mark dn_cake.ko in use, before it is loaded (KMOD_ACTIVE and its twin for this
+    boot), or no longer
+    :return: whether the marker is as asked for
+    """
+    try:
+        if active:
+            if not os.path.exists(KMOD_ACTIVE_BOOT):
+                write_file(KMOD_ACTIVE_BOOT, '%d\n' % os.getpid())
+            if not os.path.exists(KMOD_ACTIVE):
+                # OPNsense leaves what it wrote to the kernel's 30 s flush: a crash at the
+                # first load would take a configuration just saved with it
+                for path in (CONFIG, SHAPER_CONF):
+                    sync_dir(path)
+                os.sync()
+                kmod_mark(KMOD_ACTIVE, '%d\n' % os.getpid())
+        elif os.path.exists(KMOD_ACTIVE_BOOT):
+            # this boot's only: one an earlier boot left is kmod_judge()'s
+            remove_file(KMOD_ACTIVE)
+            remove_file(KMOD_ACTIVE_BOOT)
+    except OSError:
+        return False
+    return True
+
+
+def kmod_loading(loading):
+    """ mark dn_cake.ko being loaded and its first rules going in (KMOD_LOADING), or done with
+    :return: whether the marker is as asked for
+    """
+    try:
+        if loading:
+            kmod_mark(KMOD_LOADING, '%d\n' % os.getpid())
+        elif os.path.exists(KMOD_ACTIVE_BOOT):
+            # this boot's only, as in kmod_active()
+            remove_file(KMOD_LOADING)
+    except OSError:
+        return False
+    return True
+
+
+def kmod_unload():
+    """ unload dn_cake.ko, and its markers with it; it stays while a CAKE scheduler is left """
+    kmod_loading(False)
+    subprocess.run(['/sbin/kldunload', '-n', 'dn_cake.ko'], capture_output=True)
+    # 1: not loaded, anything else is no answer
+    if subprocess.run(['/sbin/kldstat', '-q', '-n', 'dn_cake.ko']).returncode == 1:
+        kmod_active(False)
+
+
+def kmod_verdict():
+    """ what KMOD_HELD says, None without it; OSError when it cannot be read """
+    try:
+        with open(KMOD_HELD, errors='replace') as f_in:
+            return f_in.read().strip() or 'an earlier boot did not end cleanly'
+    except FileNotFoundError:
+        return None
+
+
+def kmod_held():
+    """ why dn_cake.ko stays out, as kmod_judge() left it: the status asks at any time
+    :return: string, None when dn_cake.ko may be loaded
+    """
+    try:
+        return kmod_verdict()
+    except OSError as e:
+        return 'its markers cannot be read (%s)' % e
+
+
+def kmod_judge():
+    """ whether dn_cake.ko is to stay out (KMOD_HELD) after how the last boot ended, by
+    dummynet-st's rule: at once after a panic or an end while it was loading, else at the
+    second unclean end in a row. For the wrapper, under its lock and at its every start, as
+    the next boot can no longer tell. An OSError means not known: it must not be loaded then
+    """
+    old = [path for path in (KMOD_LOADING, KMOD_ACTIVE, KMOD_UNCLEAN) if os.path.exists(path)]
+    if not old or os.path.exists(KMOD_ACTIVE_BOOT):
+        return
+    if kmod_verdict() is None:
+        end = 'panic' if KMOD_ACTIVE in old and crash_saved_since(KMOD_ACTIVE) else previous_boot_end()
+        reason = None
+        if KMOD_LOADING in old:
+            reason = 'the system went down while it was loading or its rules went in'
+        elif KMOD_ACTIVE in old and end == 'panic':
+            reason = 'the system panicked while it was in use'
+        elif KMOD_ACTIVE in old and end is None and KMOD_UNCLEAN in old:
+            reason = 'two boots in a row ended without a clean shutdown while it was in use'
+        elif KMOD_ACTIVE in old and end is None:
+            # one step, so an end in between neither counts twice nor is forgotten
+            os.replace(KMOD_ACTIVE, KMOD_UNCLEAN)
+            if not sync_dir(os.path.dirname(KMOD_UNCLEAN)):
+                raise OSError('%s cannot be synced' % os.path.dirname(KMOD_UNCLEAN))
+            return
+        elif end != 'reboot':
+            return
+        if reason is not None:
+            kmod_mark(KMOD_HELD, reason + '\n')
+    # only after the verdict is safe
+    for path in old:
+        remove_file(path)
+
 
 def set_release(release_us):
     """ net.inet.ip.dummynet.release_us of the loaded dummynet_st.ko """

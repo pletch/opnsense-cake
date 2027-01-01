@@ -196,7 +196,7 @@
                     $warnings.hide();
                 }
 
-                $("#cake_retry").toggle(!!st.retry);
+                $("#cake_retry").toggle(!!st.retry || !!data.held);
 
                 showStats(data);
             });
@@ -272,7 +272,7 @@
 
 <div id="cake_retry" style="display: none; margin-bottom: 15px;">
     <button class="btn btn-primary" id="retryAct" type="button" data-endpoint="/api/cake/service/retry"
-            data-label="{{ lang._('Try dummynet-st again') }}"
+            data-label="{{ lang._('Try again after the crash') }}"
             data-error-title="{{ lang._('Error reloading the shaper') }}"></button>
 </div>
 

@@ -4,3 +4,7 @@
 # boot, and the count of unclean ends starts again (ST_ACTIVE and ST_UNCLEAN
 # in /usr/local/opnsense/scripts/cake/lib/__init__.py)
 rm -f /conf/dummynet-st.active /conf/dummynet-st.unclean
+# the same for dn_cake.ko, but not a marker of an earlier boot that the wrapper has not
+# judged (KMOD_ACTIVE_BOOT is this boot's)
+rm -f /conf/cake-kmod.unclean
+if [ -f /var/run/cake-kmod.active ]; then rm -f /conf/cake-kmod.active; fi

@@ -440,7 +440,7 @@ use it if you run a Realtek NIC without RSS, or with "out" rules.
   `/conf/dummynet-st.unclean` counts them), does not load the fork either,
   and keeps it out across later boots (`/conf/dummynet-st.held`).
   The wrapper then uses the stock dummynet, and the CAKE page says why,
-  until *Try dummynet-st again* there (from os-cake 1.4.8; before, Apply).
+  until *Try again after the crash* there (from os-cake 1.4.8; before, Apply).
 
 Details, and building the packages yourself, are in
 [`plugin/README.md`](plugin/README.md).
