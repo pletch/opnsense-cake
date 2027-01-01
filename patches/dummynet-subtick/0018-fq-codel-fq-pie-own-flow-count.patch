@@ -1,0 +1,153 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: pletch <17855860+pletch@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 00:30:00 -0500
+Subject: [PATCH] dummynet: keep the allocated flow count of fq_codel and
+ fq_pie
+
+Reconfiguring a scheduler without changing its type updates cfg.flows_cnt
+at once, but a running instance keeps the flow array it was created with.
+The packet path then uses the new count on the old array: with more flows
+it reads and writes past the end, and the next packets panic the kernel
+(page fault in fq_codel_enqueue() or fq_pie_enqueue()).
+
+With fewer flows, fq_pie_free_sched() cleans up only some of the flows, so
+the array is never freed and the scheduler's reference count never drops:
+the module can no longer be unloaded.
+
+Keep the size of the array with the array, and use it wherever the array
+is indexed. A new count takes effect when the instance is next created.
+
+Applies on top of freebsd-src pull request 2692.
+---
+--- a/sys/netpfil/ipfw/dn_sched_fq_codel.c
++++ b/sys/netpfil/ipfw/dn_sched_fq_codel.c
+@@ -300,7 +300,7 @@
+ 	param = &schk->cfg;
+ 
+ 	 /* classify a packet to queue number*/
+-	idx = fq_codel_classify_flow(m, param->flows_cnt, si);
++	idx = fq_codel_classify_flow(m, si->flows_cnt, si);
+ 	/* enqueue packet into appropriate queue using CoDel AQM.
+ 	 * Note: 'codel_enqueue' function returns 1 only when it unable to 
+ 	 * add timestamp to packet (no limit check)*/
+@@ -328,12 +328,12 @@
+ 	if (mainq->ni.length > schk->cfg.limit) {
+ 		DX(1, "over limit");
+ 		/* find first active flow */
+-		for (maxidx = 0; maxidx < schk->cfg.flows_cnt; maxidx++)
++		for (maxidx = 0; maxidx < si->flows_cnt; maxidx++)
+ 			if (si->flows[maxidx].active)
+ 				break;
+-		if (maxidx < schk->cfg.flows_cnt) {
++		if (maxidx < si->flows_cnt) {
+ 			/* find the largest sub- queue */
+-			for (i = maxidx + 1; i < schk->cfg.flows_cnt; i++) 
++			for (i = maxidx + 1; i < si->flows_cnt; i++) 
+ 				if (si->flows[i].active && si->flows[i].stats.length >
+ 					si->flows[maxidx].stats.length)
+ 					maxidx = i;
+@@ -460,6 +460,7 @@
+ 		D("cannot allocate memory for fq_codel configuration parameters");
+ 		return ENOMEM ; 
+ 	}
++	si->flows_cnt = schk->cfg.flows_cnt;
+ 
+ 	/* init perturbation for this si */
+ 	si->perturbation = random();
+@@ -469,7 +470,7 @@
+ 	STAILQ_INIT(&si->oldflows);
+ 
+ 	/* init the flows (sub-queues) */
+-	for (i = 0; i < schk->cfg.flows_cnt; i++) {
++	for (i = 0; i < si->flows_cnt; i++) {
+ 		/* init codel */
+ 		si->flows[i].cst.maxpkt_size = 500;
+ 	}
+--- a/sys/netpfil/ipfw/dn_sched_fq_codel.h
++++ b/sys/netpfil/ipfw/dn_sched_fq_codel.h
+@@ -76,6 +76,7 @@
+ 	struct dn_queue main_q; /* main queue is after si directly */
+ 
+ 	struct fq_codel_flow *flows; /* array of flows (queues) */
++	uint32_t flows_cnt;	/* size of flows; cfg.flows_cnt may change */
+ 	uint32_t perturbation; /* random value */
+ 	struct fq_codel_list newflows;	/* list of new queues */
+ 	struct fq_codel_list oldflows;		/* list of old queues */
+--- a/sys/netpfil/ipfw/dn_sched_fq_pie.c
++++ b/sys/netpfil/ipfw/dn_sched_fq_pie.c
+@@ -127,6 +127,7 @@
+ struct fq_pie_si_extra {
+ 	uint32_t nr_active_q;	/* number of active queues */
+ 	struct fq_pie_flow *flows;	/* array of flows (queues) */
++	uint32_t flows_cnt;	/* size of flows; cfg.flows_cnt may change */
+ 	};
+ 
+ /* fq_pie scheduler instance */
+@@ -877,7 +878,7 @@
+ 	param = &schk->cfg;
+ 
+ 	 /* classify a packet to queue number*/
+-	idx = fq_pie_classify_flow(m, param->flows_cnt, si);
++	idx = fq_pie_classify_flow(m, si->si_extra->flows_cnt, si);
+ 
+ 	/* enqueue packet into appropriate queue using PIE AQM.
+ 	 * Note: 'pie_enqueue' function returns 1 only when it unable to 
+@@ -903,12 +904,12 @@
+ 	 */
+ 	if (mainq->ni.length > schk->cfg.limit) {
+ 		/* find first active flow */
+-		for (maxidx = 0; maxidx < schk->cfg.flows_cnt; maxidx++)
++		for (maxidx = 0; maxidx < si->si_extra->flows_cnt; maxidx++)
+ 			if (flows[maxidx].active)
+ 				break;
+-		if (maxidx < schk->cfg.flows_cnt) {
++		if (maxidx < si->si_extra->flows_cnt) {
+ 			/* find the largest sub- queue */
+-			for (i = maxidx + 1; i < schk->cfg.flows_cnt; i++) 
++			for (i = maxidx + 1; i < si->si_extra->flows_cnt; i++) 
+ 				if (flows[i].active && flows[i].stats.length >
+ 					flows[maxidx].stats.length)
+ 					maxidx = i;
+@@ -1046,6 +1047,7 @@
+ 		D("cannot allocate memory for fq_pie flows");
+ 		return ENOMEM ; 
+ 	}
++	si->si_extra->flows_cnt = schk->cfg.flows_cnt;
+ 
+ 	/* init perturbation for this si */
+ 	si->perturbation = random();
+@@ -1056,7 +1058,7 @@
+ 	STAILQ_INIT(&si->oldflows);
+ 
+ 	/* init the flows (sub-queues) */
+-	for (i = 0; i < schk->cfg.flows_cnt; i++) {
++	for (i = 0; i < si->si_extra->flows_cnt; i++) {
+ 		flows[i].pst.parms = &schk->cfg.pcfg;
+ 		flows[i].psi_extra = si->si_extra;
+ 		pie_init(&flows[i], schk);
+@@ -1076,12 +1078,11 @@
+ fq_pie_free_sched(struct dn_sch_inst *_si)
+ {
+ 	struct fq_pie_si *si;
+-	struct fq_pie_schk *schk;
+ 	struct fq_pie_flow *f, *flows;
++	uint32_t flows_cnt;
+ 	int i;
+ 
+ 	si = (struct fq_pie_si *)_si;
+-	schk = (struct fq_pie_schk *)(_si->sched+1);
+ 
+ 	/* free the queued packets, only flows on a list have any */
+ 	STAILQ_FOREACH(f, &si->newflows, flowchain)
+@@ -1089,8 +1090,10 @@
+ 	STAILQ_FOREACH(f, &si->oldflows, flowchain)
+ 		dn_free_pkts(f->mq.head);
+ 
++	/* the last flow's cleanup callout frees si_extra: copy the count first */
+ 	flows = si->si_extra->flows;
+-	for (i = 0; i < schk->cfg.flows_cnt; i++) {
++	flows_cnt = si->si_extra->flows_cnt;
++	for (i = 0; i < flows_cnt; i++) {
+ 		pie_cleanup(&flows[i]);
+ 	}
+ 	si->si_extra = NULL;

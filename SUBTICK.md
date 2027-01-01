@@ -1733,6 +1733,30 @@ with stock `dummynet.ko`, 298-299 with 0001 to 0016, none with 0017 (4 in
 one FQ-PIE run), none after 40 switches under load. `robustness.sh`
 (`CAKE_DEBUG`) passes; the other two were not run there.
 
+**Patch 0018: FQ-CoDel and FQ-PIE keep their own flow count.** Changing
+"flows" on a scheduler with packets queued updated the count at once, but
+the running instance kept its old array. With more flows, the next packets
+went past its end: stock dummynet panics in `fq_codel_enqueue()` or
+`fq_pie_enqueue()`. With fewer, FQ-PIE's array was never freed and the
+module could not be unloaded. The instance now uses the size it was
+created with; a new count applies when it is next created. Applies on top
+of 0017.
+
+2027-01-01, FreeBSD CURRENT VM (main-n293505, INVARIANTS and WITNESS),
+FreeBSD's own dummynet with these two patches, not `dummynet_st`:
+
+| flows changed | without 0018 | with 0018 |
+|---|---|---|
+| FQ-CoDel 1024 to 2048, 4096, 65535 | panic | passes (4096 from 64) |
+| FQ-PIE 1024 to 2048, 65535 | panic | passes |
+| FQ-PIE 1024 to 64 | module stuck | passes, unloads |
+| 150 changes under load, both types | not run | passes, unloads |
+
+No mbufs were left behind. `dummynet_st` with 0018 builds on the 27.1.b and
+26.7.11 sources; it has not been run. Not fixed: 65536 flows, which `ipfw`
+accepts (OPNsense's page stops at 65535), divides by zero on the first
+packet, as the count is passed on in 16 bits.
+
 **Not tested:** RED's drop decisions across a park (see above; the
 clock they read is tested);
 FQ-CoDel and the other schedulers with parking (only CAKE pipes; the
