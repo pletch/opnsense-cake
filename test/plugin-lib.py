@@ -970,8 +970,10 @@ class Subtick(unittest.TestCase):
         # no earlier boot in the buffer: this boot's mount of a UFS root tells
         ufs = '[1] Trying to mount root from ufs:/dev/ufs/OPNsense_Nano [rw,noatime]...\n'
         dirty = '[1] WARNING: / was not properly dismounted\n'
+        glued = '[1] uhub6WARNING: / was not properly dismounted\n'
         zfs = '[1] Trying to mount root from zfs:zroot/ROOT/default []...\n'
-        for this_boot, end in [(ufs, 'reboot'), (ufs + dirty, None), (zfs, None), ('', None),
+        for this_boot, end in [(ufs, 'reboot'), (ufs + dirty, None), (ufs + glued, None),
+                               (zfs, None), ('', None),
                                ('<118>[9] Trying to mount root from ufs:x\n', None)]:
             self.msgbuf = '---<<BOOT>>---\n[1] FreeBSD\n' + this_boot
             self.assertEqual(lib.previous_boot_end(), end, this_boot)

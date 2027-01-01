@@ -774,8 +774,9 @@ def previous_boot_end():
         return 'panic'
     if kernel_line(boots[-2], 'Uptime: '):
         return 'reboot'
+    # the warning anywhere in a line: another message can run into it ("uhub6WARNING: ...")
     if kernel_line(boots[-1], 'Trying to mount root from ufs:') and \
-            not kernel_line(boots[-1], 'WARNING: / was not properly dismounted'):
+            'WARNING: / was not properly dismounted' not in boots[-1]:
         return 'reboot'
     return None
 
