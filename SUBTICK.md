@@ -804,9 +804,11 @@ It found two bugs:
   `struct dn_sch`; with one pipe that has no instance yet, `ipfw pipe
   show` writes 32 bytes past its reply buffer (in the malloc zone's slack
   on a normal kernel). Reproduced with the stock `dummynet.ko` and those
-  two commands; in FreeBSD since 0ac43d9728a7 (2017) and still in main.
-  Fixed in the fork by `0007-copy-obj-sched-length.patch`; `dn_cake.ko`
-  users keep the stock module.
+  two commands; in FreeBSD since 0ac43d9728a7 (2017). Fixed in the fork by
+  `0007-copy-obj-sched-length.patch`; `dn_cake.ko` users keep the stock
+  module. FreeBSD main has its own fix since 2026-11-26 (6805375783d0),
+  and opnsense/src since 2027-01-01 (stable/26.7 be124642dae0), after
+  26.7.11's kernel: `build.sh` skips 0007 where the source has it.
 
 With both fixes: seeds 1-3 at a million packets and seed 4 at five
 million, about 19 million pieces, passed with no KASAN report. A control
