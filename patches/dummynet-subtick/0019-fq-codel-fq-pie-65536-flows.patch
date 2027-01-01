@@ -1,0 +1,44 @@
+From 04482a0810d1d7acf60a036e8ecb8e94884f641b Mon Sep 17 00:00:00 2001
+From: Maxim Konovalov <maxim@FreeBSD.org>
+Date: Wed, 16 Dec 2026 16:34:49 -0800
+Subject: [PATCH 1/3] dummynet: fix fq_codel and fq_pie with 65536 flows
+
+Use uint32_t for the flow count to be able to pass 65536 flows to
+fq_codel_classify_flow() and fq_pie_classify_flow() without wrapping.
+The flow index, 0 to 65535, still fits in the uint16_t that holds the
+hash.
+
+PR:		302085
+Reported by:	iron.udjin
+Fixes:		91336b403aed ("Import Dummynet AQM version 0.2.1 (CoDel, FQ-CoDel, PIE and FQ-PIE).")
+MFC after:	2 weeks
+---
+From https://bugs.freebsd.org/bugzilla/show_bug.cgi?id=302085 (attachment
+279023), without its change to tests/sys/netpfil/common/dummynet.sh.
+
+diff --git a/sys/netpfil/ipfw/dn_sched_fq_codel.c b/sys/netpfil/ipfw/dn_sched_fq_codel.c
+index da108491365..931d4fa03c8 100644
+--- a/sys/netpfil/ipfw/dn_sched_fq_codel.c
++++ b/sys/netpfil/ipfw/dn_sched_fq_codel.c
+@@ -212,7 +212,7 @@ codel_enqueue(struct fq_codel_flow *q, struct mbuf *m, struct fq_codel_si *si)
+  * src port, dst port,
+  */
+ static inline int
+-fq_codel_classify_flow(struct mbuf *m, uint16_t fcount, struct fq_codel_si *si)
++fq_codel_classify_flow(struct mbuf *m, uint32_t fcount, struct fq_codel_si *si)
+ {
+ 	struct ip *ip;
+ 	struct tcphdr *th;
+diff --git a/sys/netpfil/ipfw/dn_sched_fq_pie.c b/sys/netpfil/ipfw/dn_sched_fq_pie.c
+index 90f67d59748..b31a867a51d 100644
+--- a/sys/netpfil/ipfw/dn_sched_fq_pie.c
++++ b/sys/netpfil/ipfw/dn_sched_fq_pie.c
+@@ -787,7 +787,7 @@ pie_drop_head(struct fq_pie_flow *q, struct fq_pie_si *si)
+  * src port, dst port,
+  */
+ static inline int
+-fq_pie_classify_flow(struct mbuf *m, uint16_t fcount, struct fq_pie_si *si)
++fq_pie_classify_flow(struct mbuf *m, uint32_t fcount, struct fq_pie_si *si)
+ {
+ 	struct ip *ip;
+ 	struct tcphdr *th;
