@@ -1752,10 +1752,25 @@ FreeBSD's own dummynet with these two patches, not `dummynet_st`:
 | FQ-PIE 1024 to 64 | module stuck | passes, unloads |
 | 150 changes under load, both types | not run | passes, unloads |
 
-No mbufs were left behind. `dummynet_st` with 0018 builds on the 27.1.b and
-26.7.11 sources; it has not been run. Not fixed: 65536 flows, which `ipfw`
-accepts (OPNsense's page stops at 65535), divides by zero on the first
-packet, as the count is passed on in 16 bits.
+No mbufs were left behind. Reported to FreeBSD as bug 302084, which
+suggests the same fix among others; no patch there as of 2027-01-01.
+
+**Patch 0019: 65536 flows.** By Maxim Konovalov, from FreeBSD bug 302085,
+not in FreeBSD's main as of 2027-01-01. `ipfw` accepts 65536 flows
+(OPNsense's page stops at 65535), but the count was passed on in 16 bits,
+so the first packet divided by zero. It is now passed in 32 bits.
+
+2027-01-01, VM 210 on OPNsense 27.1.b's kernel, `dummynet_st` with 0017 to
+0019: counts raised and lowered with packets queued, 65536 flows from the
+start and by a change, and 150 changes under load, each on FQ-CoDel and
+FQ-PIE: no panic, no mbufs left, the module unloads. `robustness.sh`,
+`subtick-stress.sh` (both `CAKE_DEBUG`) and `subtick-park.sh` with FQ-CoDel
+pass.
+
+The same flow-count tests pass on OPNsense 26.7.11's kernel, as do the leak
+test (4 mbufs left in one FQ-CoDel run of three, otherwise none) and
+`robustness.sh` (`CAKE_DEBUG`). The stress and park suites were not run
+there.
 
 **Not tested:** RED's drop decisions across a park (see above; the
 clock they read is tested);
